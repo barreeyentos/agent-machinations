@@ -145,12 +145,21 @@ def envs(tmp: Path, vendor: str) -> list[dict]:
 
 
 def work(files: dict[str, str] | None = None, handoff: str | None = GOOD_HANDOFF,
-         exit: int = 0, sleep: float = 0, stderr: str = "") -> dict:
-    """A worker that writes `files` plus HANDOFF.md (unless handoff is None)."""
+         exit: int = 0, sleep: float = 0, stderr: str = "",
+         run: list[list[str]] | None = None) -> dict:
+    """A worker that writes `files` plus HANDOFF.md (unless handoff is None), then runs each
+    argv in `run` in its working directory."""
     write = dict({"result.txt": "good\n"} if files is None else files)
     if handoff is not None:
         write["HANDOFF.md"] = handoff
-    return {"exit": exit, "stdout": "", "stderr": stderr, "write": write, "sleep": sleep}
+    return {"exit": exit, "stdout": "", "stderr": stderr, "write": write, "sleep": sleep,
+            "run": run or []}
+
+
+# git as a worker would run it: no user or system config, no hooks, a fixed identity.
+WORKER_GIT = ["/usr/bin/env", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "git",
+              "-c", "core.hooksPath=/dev/null", "-c", "user.name=w", "-c", "user.email=w@w",
+              "-c", "commit.gpgsign=false"]
 
 
 def message(vendor: str, text: str, sleep: float = 0) -> dict:

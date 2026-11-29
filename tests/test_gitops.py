@@ -149,6 +149,86 @@ class ChangeTests(GitopsBase):
         self.assertEqual(git(self.wt, "rev-parse", "HEAD"), before)
 
 
+class ChangedFilesTests(GitopsBase):
+    def setUp(self):
+        super().setUp()
+        (self.path / "b.txt").write_text("b\n")
+        (self.path / ".gitignore").write_text("*.log\n")
+        git(self.path, "add", ".")
+        git(self.path, "commit", "-q", "-m", "more")
+        self.wt, _ = gitops.create_worktree(self.repo, 1, 1, self.home)
+
+    def changed(self):
+        return gitops.changed_files(self.wt, "main")
+
+    def test_nothing_changed(self):
+        self.assertEqual(self.changed(), [])
+
+    def test_modified_and_untracked_including_ignored_and_handoff(self):
+        (self.wt / "a.txt").write_text("changed\n")
+        (self.wt / "sub").mkdir()
+        (self.wt / "sub" / "new file.txt").write_text("n\n")
+        (self.wt / "debug.log").write_text("ignored\n")
+        (self.wt / "HANDOFF.md").write_text("h\n")
+        self.assertEqual(self.changed(), ["HANDOFF.md", "a.txt", "debug.log", "sub/new file.txt"])
+
+    def test_staged(self):
+        (self.wt / "a.txt").write_text("changed\n")
+        git(self.wt, "add", "a.txt")
+        self.assertEqual(self.changed(), ["a.txt"])
+
+    def test_staged_then_reverted_in_worktree(self):
+        (self.wt / "a.txt").write_text("changed\n")
+        git(self.wt, "add", "a.txt")
+        (self.wt / "a.txt").write_text("a\n")
+        self.assertEqual(self.changed(), ["a.txt"])
+
+    def test_committed(self):
+        (self.wt / "a.txt").write_text("changed\n")
+        git(self.wt, "commit", "-q", "-am", "worker commit")
+        self.assertEqual(self.changed(), ["a.txt"])
+
+    def test_renamed_reports_both_paths(self):
+        git(self.wt, "mv", "a.txt", "renamed.txt")
+        self.assertEqual(self.changed(), ["a.txt", "renamed.txt"])
+        git(self.wt, "commit", "-q", "-m", "rename")
+        self.assertEqual(self.changed(), ["a.txt", "renamed.txt"])
+
+    def test_renamed_on_disk_only(self):
+        (self.wt / "a.txt").rename(self.wt / "renamed.txt")
+        self.assertEqual(self.changed(), ["a.txt", "renamed.txt"])
+
+    def test_deleted(self):
+        (self.wt / "a.txt").unlink()
+        self.assertEqual(self.changed(), ["a.txt"])
+        git(self.wt, "rm", "-q", "b.txt")
+        git(self.wt, "commit", "-q", "-m", "delete")
+        self.assertEqual(self.changed(), ["a.txt", "b.txt"])
+
+    def test_untracked_from_index_but_left_on_disk(self):
+        git(self.wt, "rm", "-q", "--cached", "a.txt")
+        self.assertEqual(self.changed(), ["a.txt"])
+
+    def test_runs_no_hooks_and_has_a_timeout(self):
+        real = subprocess.run
+        seen = []
+
+        def spy(argv, **kw):
+            seen.append((argv, kw.get("timeout")))
+            return real(argv, **kw)
+
+        with mock.patch.object(gitops.subprocess, "run", side_effect=spy):
+            self.changed()
+        self.assertTrue(seen)
+        for argv, timeout in seen:
+            self.assertEqual(argv[:5], ["git", *gitops.NO_HOOKS], argv)
+            self.assertEqual(timeout, gitops.TIMEOUT_S)
+
+    def test_missing_worktree_raises(self):
+        with self.assertRaises(GitError):
+            gitops.changed_files(self.root / "nope", "main")
+
+
 class PushTests(GitopsBase):
     def setUp(self):
         super().setUp()

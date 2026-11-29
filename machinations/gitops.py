@@ -98,6 +98,18 @@ def has_changes(worktree: Path, base: str) -> bool:
     return int(_git(worktree, "rev-list", "--count", f"{base}..HEAD").stdout.strip() or 0) > 0
 
 
+def changed_files(worktree: Path, base: str) -> list[str]:
+    """Every repo-relative path that differs from `base`: committed, staged, unstaged and
+    untracked (ignored files and HANDOFF.md included). A rename lists both paths."""
+    names: set[str] = set()
+    for args in (("diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", base, "HEAD"),
+                 ("diff", "--cached", "--name-only", "--no-renames", "--no-ext-diff", "-z", base),
+                 ("diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", base),
+                 ("ls-files", "--others", "-z")):
+        names.update(n for n in _git(worktree, *args).stdout.split("\0") if n)
+    return sorted(names)
+
+
 def diff(worktree: Path, base: str) -> str:
     # Intent-to-add makes untracked files appear in the diff without staging content.
     _git(worktree, "add", "-A", "-N", "--", ".", *_EXCLUDE_HANDOFF)

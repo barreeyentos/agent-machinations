@@ -65,6 +65,39 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.routing["feature"], [Rung("codex", "m", "low")])
         self.assertEqual((cfg.max_workers, cfg.tick_seconds), (3, 30))
 
+    def test_protected_paths_defaults(self):
+        cfg = load_config(self.write(MINIMAL.format(home=self.dir)))
+        self.assertEqual(cfg.protected_paths,
+                         ("AGENTS.md", "CLAUDE.md", "REQUIREMENTS.md", "VERIFY.md"))
+        self.assertEqual(cfg.protected_exempt_classes, frozenset({"docs", "reflect"}))
+        example = load_config(EXAMPLE)
+        self.assertEqual((example.protected_paths, example.protected_exempt_classes),
+                         (cfg.protected_paths, cfg.protected_exempt_classes))
+
+    def test_protected_paths_overrides(self):
+        text = ('protected_paths = ["docs/*.md", "SPEC.md"]\n'
+                'protected_exempt_classes = ["infra"]\n' + MINIMAL)
+        cfg = load_config(self.write(text.format(home=self.dir)))
+        self.assertEqual(cfg.protected_paths, ("docs/*.md", "SPEC.md"))
+        self.assertEqual(cfg.protected_exempt_classes, frozenset({"infra"}))
+        empty = load_config(self.write(("protected_paths = []\n" + MINIMAL).format(home=self.dir)))
+        self.assertEqual(empty.protected_paths, ())
+
+    def test_protected_matches_patterns_unless_class_exempt(self):
+        cfg = load_config(self.write(('protected_paths = ["AGENTS.md", "docs/*.md"]\n'
+                                      + MINIMAL).format(home=self.dir)))
+        paths = ["AGENTS.md", "sub/AGENTS.md", "agents.md", "docs/a.md", "src/x.py"]
+        self.assertEqual(cfg.protected("feature", paths), ["AGENTS.md", "docs/a.md"])
+        self.assertEqual(cfg.protected("docs", paths), [])
+        off = load_config(self.write(("protected_paths = []\n" + MINIMAL).format(home=self.dir)))
+        self.assertEqual(off.protected("feature", paths), [])
+
+    def test_protected_paths_must_be_string_lists(self):
+        for line in ('protected_paths = "AGENTS.md"', "protected_paths = [1]",
+                     'protected_exempt_classes = "docs"'):
+            with self.assertRaises(ConfigError, msg=line):
+                load_config(self.write((line + "\n" + MINIMAL).format(home=self.dir)))
+
     def test_missing_review_route_raises(self):
         text = MINIMAL.format(home=self.dir).replace("review = ", "nope = ")
         with self.assertRaises(ConfigError):

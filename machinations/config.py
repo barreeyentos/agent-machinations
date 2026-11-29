@@ -2,11 +2,14 @@ import math
 import os
 import tomllib
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 DEFAULT_HOME = Path.home() / ".machinations"
 DEFAULT_ENV_ALLOW = ["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL"]
 REQUIRED_ROUTES = ("review", "compress")
+DEFAULT_PROTECTED_PATHS = ("AGENTS.md", "CLAUDE.md", "REQUIREMENTS.md", "VERIFY.md")
+DEFAULT_PROTECTED_EXEMPT = frozenset({"docs", "reflect"})
 TUNABLES = (
     "max_attempts", "max_review_retries", "max_workers", "review_wait_limit_s",
     "worker_timeout_s", "verify_timeout_s", "summary_cap_chars", "failure_cap_chars",
@@ -62,10 +65,20 @@ class Config:
     summary_cap_chars: int = 4000
     failure_cap_chars: int = 6000
     tick_seconds: int = 30
+    # fnmatch patterns against repo-relative POSIX paths; workers outside the exempt
+    # classes may not change a matching file. Empty disables the check.
+    protected_paths: tuple[str, ...] = DEFAULT_PROTECTED_PATHS
+    protected_exempt_classes: frozenset[str] = DEFAULT_PROTECTED_EXEMPT
 
     @property
     def db_path(self) -> Path:
         return self.home / "mach.db"
+
+    def protected(self, cls: str, paths) -> list[str]:
+        """The given paths a task of class `cls` may not change."""
+        if cls in self.protected_exempt_classes:
+            return []
+        return [p for p in paths if any(fnmatchcase(p, pat) for pat in self.protected_paths)]
 
 
 def _path(value: str) -> Path:
@@ -121,6 +134,13 @@ def _routing(raw: dict, vendors: dict[str, VendorCfg]) -> dict[str, list[Rung]]:
     return routing
 
 
+def _strings(raw: dict, key: str, default) -> list[str]:
+    value = raw.get(key, default)
+    if not isinstance(value, (list, tuple, frozenset)) or not all(isinstance(v, str) for v in value):
+        raise ConfigError(f"{key} must be a list of strings")
+    return list(value)
+
+
 def load_config(path: Path) -> Config:
     try:
         raw = tomllib.loads(Path(path).read_text())
@@ -135,6 +155,9 @@ def load_config(path: Path) -> Config:
         risky_classes=frozenset(raw.get("risky_classes", [])),
         review_only_classes=frozenset(raw.get("review_only_classes", [])),
         env_allow=list(raw.get("env_allow", DEFAULT_ENV_ALLOW)),
+        protected_paths=tuple(_strings(raw, "protected_paths", DEFAULT_PROTECTED_PATHS)),
+        protected_exempt_classes=frozenset(_strings(raw, "protected_exempt_classes",
+                                                    DEFAULT_PROTECTED_EXEMPT)),
         **{k: raw[k] for k in TUNABLES if k in raw},
     )
 

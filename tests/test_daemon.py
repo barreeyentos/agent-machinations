@@ -17,8 +17,8 @@ from machinations.daemon import Daemon
 from machinations.gitops import GitError
 from machinations.model import State
 
-from tests.helpers import (FakeClock, calls, envs, git, make_env, message, rate_limited,
-                           script, verdict, work)
+from tests.helpers import (WORKER_GIT, FakeClock, calls, envs, git, make_env, message,
+                           rate_limited, script, verdict, work)
 
 
 class DaemonTestBase(unittest.TestCase):
@@ -308,10 +308,10 @@ class FailureTests(DaemonTestBase):
     def test_exception_in_job_escalates_only_that_task(self):
         real = daemon_mod.build_work_brief
 
-        def brief(task, repo, cfg):
+        def brief(task, repo, cfg, **kw):
             if task.title == "boom":
                 raise RuntimeError("brief exploded")
-            return real(task, repo, cfg)
+            return real(task, repo, cfg, **kw)
 
         self.script("claude", work())
         self.script("codex", verdict("codex"))
@@ -410,6 +410,104 @@ class FailureTests(DaemonTestBase):
         self.assertEqual(t.state, State.QUEUED)
         self.assertTrue(t.last_failure.startswith("verify failed"), t.last_failure)
         self.assertFalse((outside / "escaped").exists())
+
+
+class ProtectedPathTests(DaemonTestBase):
+    ORIGINAL = "# Requirements\nR1: result.txt says good\n"
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / "REQUIREMENTS.md").write_text(self.ORIGINAL)
+        (self.repo / "DECISIONS.md").write_text("# Decisions\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "repo documents")
+
+    def assert_failed_then_fixed(self, tid):
+        """codex's attempt touched REQUIREMENTS.md and failed; claude's clean retry passed."""
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.AWAITING_HUMAN)
+        self.assertEqual((t.attempts, t.ladder_step, t.author_vendor), (2, 1, "claude"))
+        self.assertEqual(self.runs(tid), [("work", "codex", "protected_paths"),
+                                          ("work", "claude", "ok"), ("review", "codex", "approve")])
+        self.assertNotIn("verifying", self.states(tid)[:3])  # failed before verify
+        [reason] = [r for r in self.reasons(tid) if r.startswith("attempt modified")]
+        self.assertTrue(reason.startswith("attempt modified protected files: REQUIREMENTS.md. "),
+                        reason)
+        self.assertIn("## Unresolved", reason)
+        [ccall] = calls(self.tmp, "claude")
+        self.assertIn("## Last failure", ccall["stdin"])
+        self.assertIn(reason, ccall["stdin"])
+        self.assertEqual(git(Path(t.worktree), "show", "HEAD:REQUIREMENTS.md"), self.ORIGINAL)
+
+    def run_feature(self, first_attempt):
+        self.script("codex", first_attempt, verdict("codex"))
+        self.script("claude", work())
+        tid = self.add()
+        self.settle(self.daemon())
+        return tid
+
+    def test_editing_a_protected_file_fails_the_attempt(self):
+        tid = self.run_feature(work({"result.txt": "good\n", "REQUIREMENTS.md": "R1 dropped\n"}))
+        self.assert_failed_then_fixed(tid)
+
+    def test_renaming_a_protected_file_fails_the_attempt(self):
+        tid = self.run_feature(work(run=[WORKER_GIT + ["mv", "REQUIREMENTS.md", "REQS.md"]]))
+        self.assert_failed_then_fixed(tid)
+
+    def test_deleting_and_committing_a_protected_file_fails_the_attempt(self):
+        tid = self.run_feature(work(run=[WORKER_GIT + ["rm", "-q", "REQUIREMENTS.md"],
+                                         WORKER_GIT + ["commit", "-q", "-m", "drop it"]]))
+        self.assert_failed_then_fixed(tid)
+
+    def test_protected_failure_escalates_at_the_attempt_limit(self):
+        self.script("codex", work({"result.txt": "good\n", "REQUIREMENTS.md": "x\n"}))
+        tid = self.add()
+        self.settle(self.daemon(dataclasses.replace(self.cfg, max_attempts=1)))
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.ESCALATED)
+        self.assertIn("attempt limit reached", self.reasons(tid)[-1])
+        self.assertTrue(t.last_failure.startswith("attempt modified protected files: REQUIREMENTS.md"))
+
+    def test_exempt_class_may_edit_a_protected_file(self):
+        self.script("agy", work({"REQUIREMENTS.md": "R1 reworded\n"}))
+        self.script("claude", verdict("claude"))
+        tid = self.add(cls="docs", verify=None)
+        self.settle(self.daemon())
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.AWAITING_HUMAN)
+        self.assertEqual(self.runs(tid), [("work", "agy", "ok"), ("review", "claude", "approve")])
+        self.assertEqual(git(Path(t.worktree), "show", "HEAD:REQUIREMENTS.md"), "R1 reworded\n")
+
+    def test_empty_protected_paths_disables_the_check(self):
+        self.script("codex", work({"result.txt": "good\n", "REQUIREMENTS.md": "R1 dropped\n"}))
+        self.script("claude", verdict("claude"))
+        tid = self.add()
+        self.settle(self.daemon(dataclasses.replace(self.cfg, protected_paths=())))
+        self.assertEqual(self.store.get(tid).state, State.AWAITING_HUMAN)
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("review", "claude", "approve")])
+
+    def test_unprotected_edit_succeeds(self):
+        self.script("codex", work({"result.txt": "good\n", "DECISIONS.md": "- chose X\n"}))
+        self.script("claude", verdict("claude"))
+        tid = self.add()
+        self.settle(self.daemon())
+        self.assertEqual(self.store.get(tid).state, State.AWAITING_HUMAN)
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("review", "claude", "approve")])
+
+    def test_briefs_point_to_the_worktrees_documents(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        self.add()
+        self.settle(self.daemon())
+        [wcall] = calls(self.tmp, "codex")
+        [rcall] = calls(self.tmp, "claude")
+        for stdin in (wcall["stdin"], rcall["stdin"]):
+            self.assertIn("## Repo documents", stdin)
+            self.assertIn("`REQUIREMENTS.md`", stdin)
+            self.assertIn("`DECISIONS.md`", stdin)
+            self.assertNotIn("`AGENTS.md`", stdin)
+            self.assertNotIn("R1: result.txt says good", stdin)  # pointed to, not pasted
+        self.assertIn("against REQUIREMENTS.md", rcall["stdin"])
 
 
 class PublishTests(DaemonTestBase):

@@ -1,11 +1,13 @@
 import contextlib
 import io
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from machinations import cli
+from machinations import briefs, cli
 from machinations.config import load_config
 from machinations.model import State
 from machinations.store import Store
@@ -212,6 +214,88 @@ class CliTest(unittest.TestCase):
         self.assertIn("queued", out)
         self.assertIn("claude", out)
         self.assertIn("running", out)
+
+
+REPO_CONFIG = """
+home = "{home}"
+[vendors.claude]
+[repos.app]
+path = "{app}"
+[repos.gone]
+path = "{gone}"
+[routing]
+review = [{{ vendor = "claude", model = "m", effort = "low" }}]
+compress = [{{ vendor = "claude", model = "m", effort = "low" }}]
+"""
+DOCS = [name for name, _ in briefs.REPO_DOCS]
+STARTERS = briefs.TEMPLATES / "repo"
+
+
+class RepoInitTest(unittest.TestCase):
+    run_cli = CliTest.run_cli
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.app = root / "app"
+        self.app.mkdir()
+        cfg_path = root / "config.toml"
+        cfg_path.write_text(REPO_CONFIG.format(home=root / "home", app=self.app, gone=root / "gone"))
+        patcher = mock.patch.dict(os.environ, {"MACH_CONFIG": str(cfg_path)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def init(self, *extra):
+        with mock.patch.object(subprocess, "run", side_effect=AssertionError("ran a process")), \
+                mock.patch.object(subprocess, "Popen", side_effect=AssertionError("ran a process")):
+            return self.run_cli("repo", "init", *extra)
+
+    def test_writes_all_seven_starters(self):
+        code, out, err = self.init("app")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines(), [f"{n}: written" for n in DOCS])
+        for n in DOCS:
+            self.assertEqual((self.app / n).read_text(), (STARTERS / n).read_text(), n)
+        self.assertEqual((self.app / "CLAUDE.md").read_text(), "@AGENTS.md\n")
+        self.assertNotIn("## Mobile", (self.app / "AGENTS.md").read_text())
+
+    def test_second_run_skips_every_file(self):
+        self.init("app")
+        (self.app / "PITFALLS.md").write_text("mine\n")
+        code, out, _ = self.init("app")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines(), [f"{n}: exists, skipped" for n in DOCS])
+        self.assertEqual((self.app / "PITFALLS.md").read_text(), "mine\n")
+
+    def test_existing_agents_md_is_never_overwritten(self):
+        (self.app / "AGENTS.md").write_text("my rules\n")
+        for extra in ((), ("--mobile",)):
+            code, out, _ = self.init("app", *extra)
+            self.assertEqual(code, 0)
+            self.assertEqual((self.app / "AGENTS.md").read_text(), "my rules\n")
+            self.assertIn("AGENTS.md: exists, skipped", out.splitlines())
+        self.assertIn("--mobile", out)
+        self.assertIn("unchanged", out)
+        self.assertIn(str(STARTERS / "AGENTS.mobile.md"), out)
+        self.assertTrue((self.app / "VERIFY.md").exists())
+
+    def test_mobile_appends_the_mobile_section(self):
+        code, out, _ = self.init("app", "--mobile")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines(), [f"{n}: written" for n in DOCS])
+        self.assertEqual((self.app / "AGENTS.md").read_text(),
+                         (STARTERS / "AGENTS.md").read_text() + "\n"
+                         + (STARTERS / "AGENTS.mobile.md").read_text())
+
+    def test_unknown_repo_or_missing_path_exits_2(self):
+        for name in ("nope", "gone"):
+            code, out, err = self.init(name)
+            self.assertEqual(code, 2, name)
+            self.assertEqual(out, "")
+            self.assertEqual(len(err.strip().splitlines()), 1, err)
+            self.assertIn(name, err)
+        self.assertFalse((Path(self.tmp.name) / "gone").exists())
 
 
 if __name__ == "__main__":

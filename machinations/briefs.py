@@ -19,6 +19,25 @@ VERDICT_SCHEMA: dict = {
 }
 DIFF_CAP_CHARS = 100_000
 HANDOFF_CAP_CHARS = 8_000
+# The standard per-repo documents, in brief order, each with when to read it. Briefs point
+# to the ones a worktree has; their contents are never copied in.
+REPO_DOCS: tuple[tuple[str, str], ...] = (
+    ("AGENTS.md", "repo instructions: build and test commands, conventions, what not to "
+                  "touch. Read it before you start."),
+    ("CLAUDE.md", "makes Claude Code load AGENTS.md. Nothing more to read in it."),
+    ("ARCHITECTURE.md", "components, boundaries, data flow, invariants, security notes. Read "
+                        "it before changing structure or crossing a component boundary."),
+    ("REQUIREMENTS.md", "end-to-end requirements (R1, R2, ...) and the check that proves "
+                        "each. Read it before changing behaviour; every requirement must hold."),
+    ("VERIFY.md", "how to prove a change works beyond unit tests. Read it before you write "
+                  "`## Verified`."),
+    ("DECISIONS.md", "past decisions and why. Read it before reversing an earlier choice."),
+    ("PITFALLS.md", "recurring mistakes in this repo. Read it before you start."),
+)
+_WORK_READ_ONLY = (" Read-only for this task: do not change it; report needed changes under "
+                   "`## Unresolved`.")
+_REVIEW_READ_ONLY = " Read-only for this task: the worker may not change it."
+_REVIEW_CHECKED = ("REQUIREMENTS.md", "ARCHITECTURE.md")
 _FENCE = re.compile(r"```[a-zA-Z]*\s*\n?(.*?)```", re.DOTALL)
 
 
@@ -41,7 +60,25 @@ def resolve_verify(task: Task, repo: RepoCfg) -> str | None:
     return cmd
 
 
-def build_work_brief(task: Task, repo: RepoCfg, cfg: Config) -> str:
+def _repo_docs(worktree: Path | None, cfg: Config, cls: str, read_only: str,
+               review: bool = False) -> str:
+    if worktree is None:
+        return ""
+    present = [(n, w) for n, w in REPO_DOCS if (Path(worktree) / n).is_file()]
+    if not present:
+        return ""
+    protected = set(cfg.protected(cls, [n for n, _ in present]))
+    lines = [f"- `{n}`: {w}" + (read_only if n in protected else "") for n, w in present]
+    checked = [n for n in _REVIEW_CHECKED if n in dict(present)]
+    if review and checked:
+        lines += ["", f"Check the diff against {' and '.join(checked)}, and request changes if "
+                      "it breaks a stated requirement or invariant."]
+    return ("## Repo documents\n\nThese files are at the worktree root. Open them when the line "
+            "says; they are not copied here.\n\n" + "\n".join(lines) + "\n\n")
+
+
+def build_work_brief(task: Task, repo: RepoCfg, cfg: Config, *,
+                     worktree: Path | None = None) -> str:
     verify = resolve_verify(task, repo) or "(none: this is a review-only task, nothing is run)"
     failure = ""
     if task.last_failure:
@@ -56,18 +93,21 @@ def build_work_brief(task: Task, repo: RepoCfg, cfg: Config) -> str:
         verify=verify,
         practices=PRACTICES_PATH.read_text().strip(),
         notes=repo.notes or "(none)",
+        repo_docs=_repo_docs(worktree, cfg, task.cls, _WORK_READ_ONLY),
         summary=task.summary or "(first attempt)",
         failure=failure if failure else "\n",
     )
 
 
-def build_review_brief(task: Task, diff: str, verify_output: str, cfg: Config) -> str:
+def build_review_brief(task: Task, diff: str, verify_output: str, cfg: Config, *,
+                       worktree: Path | None = None) -> str:
     if len(diff) > DIFF_CAP_CHARS:
         diff = diff[:DIFF_CAP_CHARS] + f"\n[... diff cut, {len(diff) - DIFF_CAP_CHARS} chars omitted ...]"
     return _render(
         "review_brief.md",
         statement=task.statement,
         acceptance=task.acceptance or "(none given)",
+        repo_docs=_repo_docs(worktree, cfg, task.cls, _REVIEW_READ_ONLY, review=True),
         verify_output=truncate_tail(verify_output, cfg.failure_cap_chars) or "(no output)",
         diff=diff or "(empty diff)",
     )
