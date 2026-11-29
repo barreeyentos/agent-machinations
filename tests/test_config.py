@@ -80,6 +80,18 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(ConfigError):
             load_config(self.write(text))
 
+    def test_vendor_with_no_run_budget_raises(self):
+        for block in ("max_runs_per_window = 3\nreserve_fraction = 0.7",
+                      "max_runs_per_window = 0", "reserve_fraction = 1.0"):
+            text = MINIMAL.replace('bin = "codex"', 'bin = "codex"\n' + block)
+            with self.assertRaises(ConfigError, msg=block) as cm:
+                load_config(self.write(text.format(home=self.dir)))
+            self.assertIn("codex", str(cm.exception))
+        ok = MINIMAL.replace('bin = "codex"', 'bin = "codex"\nmax_runs_per_window = 4\n'
+                                              'reserve_fraction = 0.7')
+        self.assertEqual(load_config(self.write(ok.format(home=self.dir))).vendors["codex"]
+                         .max_runs_per_window, 4)
+
     def test_bad_toml_raises_config_error(self):
         with self.assertRaises(ConfigError):
             load_config(self.write("this is = = not toml"))

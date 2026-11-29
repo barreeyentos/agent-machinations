@@ -65,8 +65,8 @@ class RouterTest(unittest.TestCase):
     def test_cooldown_blocks_until_it_passes(self):
         self.store.set_cooldown("claude", NOW + 10, "rate limit")
         self.assertFalse(self.avail("claude"))
-        self.store.set_cooldown("claude", NOW - 1, "rate limit")
-        self.assertTrue(self.avail("claude"))
+        self.assertFalse(available("claude", self.store, self.cfg, NOW + 9, self.run_counts))
+        self.assertTrue(available("claude", self.store, self.cfg, NOW + 11, self.run_counts))
 
     def test_concurrency_cap_blocks(self):
         self.run_counts["claude"] = 2

@@ -7,6 +7,9 @@ from .base import (RunResult, RunSpec, detect_rate_limit, int_or_none,
                    parse_json_lenient)
 
 LEVEL_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
+# Headless agy auto-denies every shell command unless an allow-rule exists. Work runs allow
+# commands; --sandbox is what confines them to the working directory.
+WORK_SETTINGS = {"permissions": {"allow": ["command(*)"]}}
 
 
 class AgyAdapter:
@@ -21,7 +24,7 @@ class AgyAdapter:
         if spec.read_only:
             a += ["--mode", "plan"]
         else:
-            a += ["--mode", "accept-edits"]
+            a += ["--mode", "accept-edits", "--settings", json.dumps(WORK_SETTINGS)]
             for p in spec.writable:
                 a += ["--add-dir", str(p)]
         if spec.schema is not None:
@@ -31,9 +34,13 @@ class AgyAdapter:
 
     def parse(self, exit_code: int, stdout: str, stderr: str) -> RunResult:
         data = parse_json_lenient(stdout)
-        final, tokens, is_error = "", None, False
+        final, tokens, is_error, error = "", None, False, ""
         if isinstance(data, dict):
             is_error = bool(data.get("is_error") or data.get("error"))
+            err = data.get("error")
+            if isinstance(err, dict):
+                err = err.get("message") or json.dumps(err)
+            error = err if isinstance(err, str) else ""
             for k in ("result", "response", "text", "output", "final_message"):
                 if isinstance(data.get(k), str):
                     final = data[k]
@@ -51,5 +58,5 @@ class AgyAdapter:
         else:
             final = stdout.strip()
         eff = exit_code if exit_code != 0 else (1 if is_error else 0)
-        limited, reset = detect_rate_limit(eff, stdout, stderr)
+        limited, reset = detect_rate_limit(eff, stderr, error)
         return RunResult(exit_code, final, tokens, limited, reset, False)

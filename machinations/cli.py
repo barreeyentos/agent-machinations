@@ -45,6 +45,11 @@ def cmd_add(cfg, store, a):
         raise UserError(f"unknown class {a.cls!r}; known: {', '.join(sorted(cfg.routing))}")
     if a.vendor is not None and a.vendor not in cfg.vendors:
         raise UserError(f"unknown vendor {a.vendor!r}; known: {', '.join(sorted(cfg.vendors))}")
+    if a.vendor is not None:
+        ladder = sorted({r.vendor for r in cfg.routing[a.cls]})
+        if a.vendor not in ladder:
+            raise UserError(f"vendor {a.vendor!r} has no rung for class {a.cls!r}, so the task "
+                            f"could never be dispatched; that class uses: {', '.join(ladder)}")
     if a.verify is None and a.cls not in cfg.review_only_classes:
         raise UserError(f"--verify is required for class {a.cls!r}")
     if a.verify is not None and a.verify.startswith("@"):
@@ -97,6 +102,9 @@ def cmd_show(cfg, store, a):
 
 
 def cmd_approve(cfg, store, a):
+    t = _get(store, a.id)
+    if t.state != State.AWAITING_APPROVAL:
+        raise UserError(f"task {a.id} is {t.state}; only an awaiting_approval task can be approved")
     _move(store, a.id, State.QUEUED, "approved by human")
     wake(cfg)
 

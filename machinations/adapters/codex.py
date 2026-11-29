@@ -40,7 +40,7 @@ class CodexAdapter:
         return a
 
     def parse(self, exit_code: int, stdout: str, stderr: str) -> RunResult:
-        final, tokens, failed = "", None, False
+        final, tokens, failed, errors = "", None, False, []
         for line in stdout.splitlines():
             line = line.strip()
             if not line.startswith("{"):
@@ -63,9 +63,10 @@ class CodexAdapter:
                     tokens = (tokens or 0) + sum(p or 0 for p in parts)
             elif t in ("turn.failed", "error"):
                 failed = True
-                msg = ev.get("message") or (ev.get("error") or {}).get("message")
+                err = ev.get("error")
+                msg = ev.get("message") or (err.get("message") if isinstance(err, dict) else err)
                 if isinstance(msg, str):
-                    stderr = stderr + "\n" + msg
+                    errors.append(msg)
         eff = exit_code if exit_code != 0 else (1 if failed else 0)
-        limited, reset = detect_rate_limit(eff, stderr, stdout if failed or exit_code else "")
+        limited, reset = detect_rate_limit(eff, stderr, *errors)
         return RunResult(exit_code, final, tokens, limited, reset, False)

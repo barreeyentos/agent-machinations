@@ -1,11 +1,13 @@
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from machinations.adapters import (RunSpec, get_adapter, kill, run,
+from machinations.adapters.base import worker_env
+from machinations.adapters import (RunSpec, get_adapter, kill, kill_group_if_leader, run,
                                    scrubbed_env)
 
 FAKE = str(Path(__file__).parent / "fakes" / "fake_agent.py")
@@ -54,6 +56,32 @@ class TestEnv(Base):
             get_adapter("nope")
 
 
+class TestWorkerEnv(Base):
+    def test_worker_env_keeps_allow_list_and_adds_only_the_git_lockdown(self):
+        env = worker_env(["PATH"], {"PATH": "/bin", "GH_TOKEN": "t", "SSH_AUTH_SOCK": "/s"})
+        self.assertEqual(env["PATH"], "/bin")
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertNotIn("SSH_AUTH_SOCK", env)
+        self.assertEqual(env["GIT_SSH_COMMAND"], "/usr/bin/false")
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+
+    def test_git_under_worker_env_has_no_credential_helper(self):
+        home = self.tmp / "home"
+        home.mkdir()
+        (home / ".gitconfig").write_text("[credential]\n\thelper = store\n")
+        base = {"PATH": os.environ["PATH"], "HOME": str(home)}
+        plain = subprocess.run(["git", "config", "--get", "credential.helper"],
+                               env=base, capture_output=True, text=True)
+        self.assertEqual(plain.stdout.strip(), "store")
+        locked = subprocess.run(["git", "config", "--get", "credential.helper"],
+                                env=worker_env(["PATH", "HOME"], base), capture_output=True, text=True)
+        self.assertEqual(locked.stdout.strip(), "")
+
+    def test_lockdown_wins_over_an_allow_listed_variable(self):
+        env = worker_env(["GIT_SSH_COMMAND"], {"GIT_SSH_COMMAND": "ssh"})
+        self.assertEqual(env["GIT_SSH_COMMAND"], "/usr/bin/false")
+
+
 class TestArgv(Base):
     def test_no_adapter_emits_a_bypass_flag(self):
         for v in VENDORS:
@@ -63,6 +91,30 @@ class TestArgv(Base):
                 bad = [a for a in argv if "dangerously" in a or a in ("--continue", "--resume", "-c", "-r")
                        or a in ("danger-full-access", "bypassPermissions", "--conversation")]
                 self.assertFalse(bad, (v, ro, bad))
+
+    def _settings(self, vendor, read_only):
+        argv = get_adapter(vendor).argv(self.spec(vendor=vendor, read_only=read_only), vendor)
+        return json.loads(argv[argv.index("--settings") + 1]) if "--settings" in argv else None
+
+    def test_claude_work_runs_bash_only_inside_the_sandbox(self):
+        sandbox = self._settings("claude", False)["sandbox"]
+        self.assertTrue(sandbox["enabled"])
+        self.assertTrue(sandbox["autoAllowBashIfSandboxed"])
+        self.assertFalse(sandbox["allowUnsandboxedCommands"])
+
+    def test_agy_work_allows_commands_and_keeps_the_sandbox(self):
+        self.assertEqual(self._settings("agy", False)["permissions"]["allow"], ["command(*)"])
+        self.assertIn("--sandbox", get_adapter("agy").argv(self.spec(vendor="agy"), "agy"))
+
+    def test_claude_work_disallows_push_and_gh(self):
+        w = get_adapter("claude").argv(self.spec(), "claude")
+        denied = w[w.index("--disallowedTools") + 1].split(",")
+        self.assertIn("Bash(git push*)", denied)
+        self.assertIn("Bash(gh *)", denied)
+
+    def test_review_runs_get_no_widened_settings(self):
+        for v in ("claude", "agy"):
+            self.assertIsNone(self._settings(v, True), v)
 
     def test_prompt_is_one_argv_element_or_stdin(self):
         nasty = "x; rm -rf ~ $(id)"
@@ -150,10 +202,11 @@ class TestParse(Base):
 
     def test_rate_limit_output_sets_flag(self):
         now = time.time()
+        epoch = int(now) + 3600
         c = get_adapter("claude").parse(
-            1, json.dumps({"is_error": True, "result": "Claude AI usage limit reached|1900000000"}), "")
+            1, json.dumps({"is_error": True, "result": f"Claude AI usage limit reached|{epoch}"}), "")
         self.assertTrue(c.rate_limited)
-        self.assertEqual(c.reset_at, 1900000000.0)
+        self.assertEqual(c.reset_at, float(epoch))
         x = get_adapter("codex").parse(
             1, "", "ERROR: You've hit your usage limit. Try again in 2 hours 30 minutes.")
         self.assertTrue(x.rate_limited)
@@ -174,6 +227,54 @@ class TestParse(Base):
 
     def test_plain_failure_not_rate_limited(self):
         self.assertFalse(get_adapter("codex").parse(2, "", "boom").rate_limited)
+
+    def test_bare_429_and_generic_limit_reached_are_not_rate_limits(self):
+        for v in VENDORS:
+            for err in ("fetching https://x: HTTP 429 from a docs site", "max turns limit reached",
+                        "context length limit reached"):
+                self.assertFalse(get_adapter(v).parse(1, "", err).rate_limited, (v, err))
+
+    def test_rate_limit_words_outside_the_error_channel_do_not_count(self):
+        talk = "I added rate limit handling; the usage limit is now configurable"
+        c = get_adapter("claude").parse(
+            1, json.dumps({"is_error": False, "result": talk}), "crashed")
+        self.assertFalse(c.rate_limited)
+        events = [{"type": "item.completed", "item": {"type": "agent_message", "text": talk}},
+                  {"type": "item.completed", "item": {"type": "command_execution",
+                                                      "aggregated_output": "429 Too Many Requests"}},
+                  {"type": "turn.failed", "error": {"message": "sandbox error"}}]
+        x = get_adapter("codex").parse(1, "\n".join(json.dumps(e) for e in events), "")
+        self.assertFalse(x.rate_limited)
+        g = get_adapter("agy").parse(
+            1, json.dumps({"status": "error", "response": talk, "denied_actions": []}), "crash")
+        self.assertFalse(g.rate_limited)
+
+    def test_error_channel_rate_limits_are_detected(self):
+        ev = {"type": "turn.failed", "error": {"message": "You've hit your usage limit."}}
+        self.assertTrue(get_adapter("codex").parse(0, json.dumps(ev), "").rate_limited)
+        ev = {"type": "error", "message": "stream error: usage limit reached"}
+        self.assertTrue(get_adapter("codex").parse(1, json.dumps(ev), "").rate_limited)
+        ev = {"type": "turn.failed", "error": "Too many requests"}
+        self.assertTrue(get_adapter("codex").parse(1, json.dumps(ev), "").rate_limited)
+        g = get_adapter("agy").parse(1, json.dumps({"error": "RESOURCE_EXHAUSTED: quota exceeded"}), "")
+        self.assertTrue(g.rate_limited)
+        g = get_adapter("agy").parse(
+            1, json.dumps({"error": {"message": "Too many requests"}}), "")
+        self.assertTrue(g.rate_limited)
+
+    def test_rate_limit_needs_a_failed_exit(self):
+        for v in VENDORS:
+            self.assertFalse(get_adapter(v).parse(0, "", "rate limit exceeded").rate_limited, v)
+
+    def test_reset_at_is_capped_at_a_day(self):
+        now = time.time()
+        far = int(now) + 30 * 86400
+        c = get_adapter("claude").parse(
+            1, json.dumps({"is_error": True, "result": f"Claude AI usage limit reached|{far}"}), "")
+        self.assertTrue(c.rate_limited)
+        self.assertLessEqual(c.reset_at, now + 86400 + 5)
+        x = get_adapter("codex").parse(1, "", "usage limit hit. Try again in 9 days.")
+        self.assertLessEqual(x.reset_at, time.time() + 86400 + 5)
 
 
 class TestRun(Base):
@@ -245,6 +346,38 @@ class TestRun(Base):
 
     def test_kill_of_dead_pid_is_quiet(self):
         kill(2 ** 22 + 12345)
+        self.assertFalse(kill_group_if_leader(2 ** 22 + 12345))
+
+    def wait_gone(self, pid, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_stragglers_in_the_group_are_killed_after_exit(self):
+        pidfile = self.tmp / "straggler.pid"
+        self.write_script([{"spawn": ["/bin/sleep", "30"], "spawn_pidfile": str(pidfile)}])
+        r = run(self.spec(), FAKE, self.env())
+        self.assertEqual(r.exit_code, 0)
+        pid = int(pidfile.read_text())
+        if not self.wait_gone(pid):
+            os.kill(pid, 9)
+            self.fail("straggler survived its parent's run")
+
+    def test_kill_group_if_leader(self):
+        import subprocess
+        leader = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+        member = subprocess.Popen(["/bin/sleep", "30"])  # in our own process group
+        self.addCleanup(member.kill)
+        self.addCleanup(leader.kill)
+        self.assertTrue(kill_group_if_leader(leader.pid))
+        self.assertEqual(leader.wait(5), -15)
+        self.assertFalse(kill_group_if_leader(member.pid))
+        self.assertIsNone(member.poll())
 
 
 if __name__ == "__main__":

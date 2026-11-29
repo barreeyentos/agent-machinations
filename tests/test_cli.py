@@ -88,11 +88,30 @@ class CliTest(unittest.TestCase):
 
     def test_verify_alias_resolved(self):
         code, out, _ = self.run_cli("add", "--repo", "r", "--class", "feature",
-                                    "--title", "T", "--verify", "@test", "--vendor", "claude")
+                                    "--title", "T", "--verify", "@test", "--vendor", "codex")
         self.assertEqual(code, 0)
         t = self.store().get(int(out))
         self.assertEqual(t.verify_cmd, "@test")
-        self.assertEqual(t.pinned_vendor, "claude")
+        self.assertEqual(t.pinned_vendor, "codex")
+
+    def test_add_rejects_a_vendor_not_on_the_class_ladder(self):
+        code, _, err = self.run_cli("add", "--repo", "r", "--class", "feature", "--title", "T",
+                                    "--verify", "true", "--vendor", "claude")
+        self.assertEqual(code, 2)
+        self.assertIn("claude", err)
+        self.assertIn("feature", err)
+        self.assertEqual(self.store().list(), [])
+
+    def test_approve_requires_awaiting_approval(self):
+        tid = self.add()  # queued
+        s = self.store()
+        s.transition(tid, State.ESCALATED, reason="x")
+        code, _, err = self.run_cli("approve", str(tid))
+        self.assertEqual(code, 2)
+        self.assertIn("escalated", err)
+        self.assertEqual(s.get(tid).state, State.ESCALATED)
+        code, _, err = self.run_cli("approve", "99")
+        self.assertEqual(code, 2)
 
     def test_approve_then_list(self):
         tid = self.add("infra")

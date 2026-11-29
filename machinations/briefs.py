@@ -15,6 +15,7 @@ VERDICT_SCHEMA: dict = {
         "reasons": {"type": "array", "items": {"type": "string"}},
     },
     "required": ["verdict", "reasons"],
+    "additionalProperties": False,  # codex rejects a strict schema without this
 }
 DIFF_CAP_CHARS = 100_000
 HANDOFF_CAP_CHARS = 8_000

@@ -6,9 +6,16 @@ import json
 from .base import (RunResult, RunSpec, detect_rate_limit, int_or_none,
                    parse_json_lenient)
 
-WORK_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep", "WebFetch", "WebSearch",
-              "Bash(git *)", "Bash(ls *)", "Bash(cat *)", "Bash(grep *)", "Bash(rg *)",
-              "Bash(head *)", "Bash(tail *)", "Bash(wc *)", "Bash(pwd)"]
+WORK_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep", "WebFetch", "WebSearch"]
+# Work runs get the OS-level sandbox: Bash is auto-allowed because it is confined to the
+# working directory, and a command that cannot run sandboxed is refused, not run outside it.
+# "*" opens the network, which the design allows for installs and docs.
+WORK_SETTINGS = {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True,
+                             "allowUnsandboxedCommands": False,
+                             "network": {"allowedDomains": ["*"]}}}
+# Defence in depth only: prefix rules are easy to sidestep (`git -C . push`, `env gh`). The
+# daemon pushes; a worker has no reason to.
+WORK_DENIED = ["Bash(git push*)", "Bash(gh *)"]
 REVIEW_TOOLS = ["Read", "Glob", "Grep"]
 REVIEW_DENIED = ["Edit", "Write", "NotebookEdit", "Bash"]
 
@@ -27,7 +34,9 @@ class ClaudeAdapter:
                   "--disallowedTools", ",".join(REVIEW_DENIED)]
         else:
             a += ["--permission-mode", "acceptEdits",
-                  "--allowedTools", ",".join(WORK_TOOLS)]
+                  "--allowedTools", ",".join(WORK_TOOLS),
+                  "--disallowedTools", ",".join(WORK_DENIED),
+                  "--settings", json.dumps(WORK_SETTINGS)]
             for p in spec.writable:
                 a += ["--add-dir", str(p)]
         if spec.schema is not None:
@@ -52,5 +61,5 @@ class ClaudeAdapter:
         else:
             final = stdout.strip()
         eff = exit_code if exit_code != 0 else (1 if is_error else 0)
-        limited, reset = detect_rate_limit(eff, final, stdout, stderr)
+        limited, reset = detect_rate_limit(eff, stderr, final if is_error else "")
         return RunResult(exit_code, final, tokens, limited, reset, False)

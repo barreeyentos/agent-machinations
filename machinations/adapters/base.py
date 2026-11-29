@@ -62,12 +62,45 @@ def scrubbed_env(allow: list[str], base: Mapping[str, str] | None = None) -> dic
     return {k: src[k] for k in allow if k in src}
 
 
+# Git and gh settings that leave a worker without the user's push credentials: no credential
+# helper, no ssh, no prompts, no gh login. Public https fetches still work. This stops a push
+# that merely tries; a worker that unsets these can still read the home directory, so branch
+# protection on the remote is what makes "never pushes main" a guarantee.
+GIT_LOCKDOWN = {
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_ASKPASS": "/usr/bin/false",
+    "SSH_ASKPASS": "/usr/bin/false",
+    "GIT_SSH_COMMAND": "/usr/bin/false",
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": "credential.helper",
+    "GIT_CONFIG_VALUE_0": "",
+    "GH_CONFIG_DIR": "/var/empty",
+}
+
+
+def worker_env(allow: list[str], base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment for agent runs and verify commands: the allow-list plus GIT_LOCKDOWN."""
+    return {**scrubbed_env(allow, base), **GIT_LOCKDOWN}
+
+
 def kill(pid: int) -> None:
     """SIGTERM to the process group. Quiet if it is already gone."""
     try:
         os.killpg(os.getpgid(pid), signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+def kill_group_if_leader(pid: int) -> bool:
+    """SIGTERM to pid's process group, only when pid still leads it (every child we start
+    does). A pid that is gone or was reused by a non-leader is left alone."""
+    try:
+        if os.getpgid(pid) != pid:
+            return False
+        os.killpg(pid, signal.SIGTERM)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
 
 
 def _killpg(pgid: int, sig: int) -> None:
@@ -127,8 +160,9 @@ def run(spec: RunSpec, bin: str, env: dict[str, str],
             except subprocess.TimeoutExpired:
                 _killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
-        if timed_out:
-            _killpg(proc.pid, signal.SIGKILL)  # sweep any stragglers in the group
+        # Sweep anything the child left running in its group. The group id cannot be
+        # reused while any member is alive, so this never hits an unrelated process.
+        _killpg(proc.pid, signal.SIGKILL)
     stdout = out_path.read_text(errors="replace")
     stderr = err_path.read_text(errors="replace")
     result = adapter.parse(proc.returncode, stdout, stderr)
@@ -141,8 +175,9 @@ def run(spec: RunSpec, bin: str, env: dict[str, str],
 
 RATE_LIMIT_RE = re.compile(
     r"usage limit|rate[ _-]?limit|too many requests|quota (?:exceeded|exhausted|reached)|"
-    r"exhausted your|resource[_ ]exhausted|\b429\b|limit reached|hit your .{0,20}limit|"
+    r"exhausted your|resource[_ ]exhausted|hit your .{0,20}limit|"
     r"overloaded_error|credit balance is too low", re.I)
+MAX_RESET_S = 86400  # a reported reset further out than this is treated as this
 
 _REL_RE = re.compile(
     r"(?:in|after)\s+(?:(\d+)\s*(?:days?|d)\b[ ,and]*)?(?:(\d+)\s*(?:hours?|hrs?|h)\b[ ,and]*)?"
@@ -177,11 +212,14 @@ def find_reset_at(text: str, now: float | None = None) -> float | None:
 
 
 def detect_rate_limit(exit_code: int, *texts: str) -> tuple[bool, float | None]:
-    """Rate-limit wording only counts alongside a failure signal (non-zero exit or error
-    flag handled by the caller), so a successful answer that merely mentions limits is safe."""
+    """Callers pass only the vendor's error channel (stderr, error events, error results),
+    never the model's own words. Wording counts only with a non-zero effective exit, so a
+    successful answer that merely mentions limits is safe."""
     joined = "\n".join(t for t in texts if t)
     if exit_code != 0 and RATE_LIMIT_RE.search(joined):
-        return True, find_reset_at(joined)
+        now = time.time()
+        reset = find_reset_at(joined, now)
+        return True, None if reset is None else min(reset, now + MAX_RESET_S)
     return False, None
 
 

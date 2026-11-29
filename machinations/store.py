@@ -249,10 +249,12 @@ class Store:
     # Cooldowns
 
     def set_cooldown(self, vendor: str, until: float, reason: str) -> None:
+        """Extends a vendor's cooldown; never shortens a later one already set."""
         with self._write() as db:
             db.execute(
                 "INSERT INTO cooldowns (vendor, until, reason) VALUES (?, ?, ?)"
-                " ON CONFLICT(vendor) DO UPDATE SET until = excluded.until, reason = excluded.reason",
+                " ON CONFLICT(vendor) DO UPDATE SET until = excluded.until, reason = excluded.reason"
+                " WHERE excluded.until > cooldowns.until",
                 (vendor, until, reason),
             )
             self._log(db, self._clock(), "cooldown", reason, vendor=vendor)

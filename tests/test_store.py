@@ -138,6 +138,12 @@ class StoreTest(unittest.TestCase):
         row = self.store.ledger()[-1]
         self.assertEqual((row["vendor"], row["reason"]), ("claude", "again"))
 
+    def test_cooldown_is_never_shortened(self):
+        self.store.set_cooldown("claude", 9000.0, "long reset reported")
+        self.store.set_cooldown("claude", 5000.0, "default backoff")
+        self.assertEqual(self.store.cooldown_until("claude"), 9000.0)
+        self.assertEqual(self.store.ledger()[-1]["reason"], "default backoff")  # still logged
+
     def test_ledger_since_filter(self):
         now = [100.0]
         store = Store(Path(self.tmp.name) / "clock.db", clock=lambda: now[0])

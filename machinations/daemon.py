@@ -36,6 +36,9 @@ RATE_LIMIT_BACKOFF_S = 900
 MERGE_CHECK_INTERVAL_S = 600
 RESTART_REASON = "daemon restarted mid-run"
 REASON_CAP_CHARS = 1000
+MAX_RATE_LIMIT_STREAK = 5    # consecutive rate-limited work runs before a task escalates
+MAX_PUBLISH_FAILURES = 5     # failed push/PR tries after an approval before it escalates
+PUBLISH_RETRY_INTERVAL_S = 60
 
 
 class TaskError(Exception):
@@ -101,6 +104,10 @@ class Daemon:
                                         thread_name_prefix="machd-job")
         self._jobs: dict[int, _Job] = {}
         self._merge_checked: dict[int, float] = {}
+        # Approved but not yet pushed: task id -> (reviewer, reasons), and failed tries so far
+        # with the time of the last. In memory: after a restart the task is reviewed again.
+        self._approved: dict[int, tuple[Rung, list[str]]] = {}
+        self._publish_failures: dict[int, tuple[int, float]] = {}
         self._wakeup = threading.Event()
         self._stop = False
         self._lock_fd: int | None = None
@@ -135,17 +142,22 @@ class Daemon:
     def recover(self) -> None:
         """Once at start, before any job: nothing from a previous process is still ours."""
         for run in self.store.open_runs():
+            # A child of a daemon that died may still be running. Every child leads its own
+            # process group; a pid that no longer does is someone else's now.
+            if run.pid and adapters.kill_group_if_leader(run.pid):
+                log.warning("recovery: killed orphaned process group %s (run %s)", run.pid, run.id)
             try:
                 self.store.finish_run(run.id, exit_code=None, outcome="orphaned")
             except KeyError:
                 pass
-        for task in self.store.list([State.RUNNING, State.VERIFYING]):
+        for task in self.store.list([State.RUNNING]):
             try:
                 self.store.transition(task.id, State.QUEUED, reason=RESTART_REASON,
                                       last_failure=RESTART_REASON)
             except (InvalidTransition, KeyError) as e:
                 log.warning("recovery: task %s: %s", task.id, e)
-        # A task in 'reviewing' stays there; tick() starts a new review for it.
+        # A task in 'verifying' stays there; its committed work is verified again, which costs
+        # no tokens and no attempt. A task in 'reviewing' stays there; tick() reviews it again.
 
     def acquire_lock(self) -> bool:
         if self._lock_fd is not None:
@@ -188,13 +200,22 @@ class Daemon:
         self._wakeup.set()
 
     def close(self) -> None:
-        """Kill in-flight children and wait for their threads. Their runs stay open and are
-        marked orphaned by the next recover()."""
+        """Stop without costing a task an attempt. Jobs that already finished are reaped
+        normally; the rest are killed and reaped as killed: a work task goes back to
+        'queued' with the attempt refunded, a review or verify task stays where it is."""
         if self._closed:
             return
-        self._closed = True
-        for job in self._jobs.values():
-            self._kill_job(job)
+        self._closed = True  # also stops reaping from starting new jobs
+        try:
+            self._reap(self.clock())
+            for job in self._jobs.values():
+                self._kill_job(job)
+            futures = [j.future for j in self._jobs.values() if j.future is not None]
+            if futures:
+                wait(futures)
+            self._reap(self.clock())
+        except Exception:
+            log.exception("close: reaping in-flight jobs failed")
         self._pool.shutdown(wait=True, cancel_futures=True)
         if self._lock_fd is not None:
             os.close(self._lock_fd)
@@ -288,7 +309,8 @@ class Daemon:
 
     def _on_start(self, job: _Job, pid: int) -> None:
         job.pid = pid
-        self.store.set_run_pid(job.run_id, pid)
+        if job.run_id is not None:  # verify jobs have no run row
+            self.store.set_run_pid(job.run_id, pid)
         if job.kill_requested:
             adapters.kill(pid)
 
@@ -308,7 +330,7 @@ class Daemon:
                        writable=writable, read_only=read_only,
                        timeout_s=self.cfg.worker_timeout_s, schema=schema, log_path=base)
         return adapters.run(spec, self.cfg.vendors[r.vendor].bin,
-                            adapters.scrubbed_env(self.cfg.env_allow),
+                            adapters.worker_env(self.cfg.env_allow),
                             on_start=lambda pid: self._on_start(job, pid))
 
     def _work_job(self, job: _Job, repo: RepoCfg, seq: int) -> None:
@@ -319,12 +341,13 @@ class Daemon:
         job.out.run = self._run_agent(job, brief, cwd=wt, writable=list(repo.writable_caches),
                                       read_only=False, schema=None)
 
-    def _verify_job(self, job: _Job, cmd: str) -> None:
+    def _verify_job(self, job: _Job, cmd: str, writable: list[Path]) -> None:
         task = job.task
         job.out.verify = run_verify(cmd, Path(task.worktree),
-                                    adapters.scrubbed_env(self.cfg.env_allow),
+                                    adapters.worker_env(self.cfg.env_allow),
                                     self.cfg.verify_timeout_s, self.cfg.failure_cap_chars,
-                                    self._verify_log(task))
+                                    self._verify_log(task), writable=writable,
+                                    on_start=lambda pid: self._on_start(job, pid))
 
     def _review_job(self, job: _Job, repo: RepoCfg) -> None:
         task = job.task
@@ -365,8 +388,7 @@ class Daemon:
             return
         log.warning("KILL file found: terminating every open run")
         for job in self._jobs.values():
-            if job.run_id is not None:
-                job.kill_requested = True  # also covers a child that has not started yet
+            self._kill_job(job)  # also covers a child that has not started yet
         for run in self.store.open_runs():
             if run.pid:
                 adapters.kill(run.pid)
@@ -414,22 +436,32 @@ class Daemon:
             return
         getattr(self, f"_reaped_{job.kind}")(job, task, out, now)
 
+    def _killed_by(self) -> str:
+        return "machd stopping" if self._closed else "mach pause --kill"
+
     def _reaped_work(self, job: _Job, task: Task, out: _Out, now: float) -> None:
         r = out.run
         if job.kill_requested and (r is None or r.exit_code != 0):
             self._finish_run(job, r, "killed")
             self._discard_worktree(task)
             self.store.transition(task.id, State.QUEUED,
-                                  reason="worker killed by mach pause --kill; not an attempt",
+                                  reason=f"worker killed by {self._killed_by()}; not an attempt",
                                   attempts=max(0, task.attempts - 1))
             return
-        if r.rate_limited:
+        # A timeout is a failed attempt even if the output mentions limits; otherwise a hung
+        # worker would be refunded and rerun forever.
+        if r.rate_limited and not r.timed_out:
             self._finish_run(job, r, "rate_limited")
             self._cooldown(job, r, now)
             self._discard_worktree(task)
+            refund = max(0, task.attempts - 1)
+            if self._rate_limit_streak(task.id) >= MAX_RATE_LIMIT_STREAK:
+                self._escalate(task.id, f"rate limited {MAX_RATE_LIMIT_STREAK} times in a row",
+                               self._run_output(job, r), attempts=refund)
+                return
             self.store.transition(task.id, State.QUEUED,
                                   reason=f"rate limited on {job.rung.vendor}; not an attempt",
-                                  attempts=max(0, task.attempts - 1))
+                                  attempts=refund)
             return
         if r.timed_out or r.exit_code != 0:
             self._finish_run(job, r, "timeout" if r.timed_out else "failed")
@@ -452,8 +484,20 @@ class Daemon:
             summary = truncate_tail(summary, self.cfg.summary_cap_chars)
         self._after_work(task, summary)
 
+    def _rate_limit_streak(self, task_id: int) -> int:
+        """How many of the task's latest work runs were rate limited, back to the last that
+        was not. From the runs table, so it survives a restart."""
+        n = 0
+        for run in reversed(self.store.runs(task_id)):
+            if run.kind != "work":
+                continue
+            if run.outcome != "rate_limited":
+                break
+            n += 1
+        return n
+
     def _start_compress(self, task: Task, summary: str, now: float) -> bool:
-        if self._paused():
+        if self._paused() or self._closed:
             return False
         rung = router.pick_compressor(self.store, self.cfg, now, self._running())
         if rung is None:
@@ -471,7 +515,7 @@ class Daemon:
             log.warning("task %s: compress failed: %s", task.id, out.error)
         elif r is None or job.kill_requested and r.exit_code != 0:
             outcome = "killed"
-        elif r.rate_limited:
+        elif r.rate_limited and not r.timed_out:
             outcome = "rate_limited"
             self._cooldown(job, r, now)
         elif r.exit_code != 0 or r.timed_out or not r.final_message.strip():
@@ -507,10 +551,15 @@ class Daemon:
                             f"{task.verify_cmd!r}") from None
         if cmd is None:
             raise TaskError(f"class {task.cls!r} needs a verify command and the task has none")
-        self._submit(_Job(task=task, kind="verify", expect=State.VERIFYING), self._verify_job, cmd)
+        self._submit(_Job(task=task, kind="verify", expect=State.VERIFYING), self._verify_job, cmd,
+                     list(repo.writable_caches))
 
     def _reaped_verify(self, job: _Job, task: Task, out: _Out, now: float) -> None:
         v = out.verify
+        if job.kill_requested and not v.passed:
+            # Stays in 'verifying'; the verify runs again once the daemon is unpaused or back.
+            log.info("task %s: verify killed by %s; not an attempt", task.id, self._killed_by())
+            return
         if v.passed:
             self.store.transition(task.id, State.REVIEWING, reason="verify passed",
                                   review_retries=0)
@@ -519,8 +568,17 @@ class Daemon:
                                v.output)
 
     def _start_reviews(self, now: float) -> None:
-        for task in self.store.list([State.REVIEWING]):
+        reviewing = self.store.list([State.REVIEWING])
+        ids = {t.id for t in reviewing}
+        for task_id in [k for k in self._approved if k not in ids]:
+            self._forget_approval(task_id)  # cancelled or moved on by the human
+        for task in reviewing:
             if task.id in self._jobs:
+                continue
+            if task.id in self._approved:
+                _, last = self._publish_failures.get(task.id, (0, 0.0))
+                if now - last >= PUBLISH_RETRY_INTERVAL_S:
+                    self._guard(task.id, lambda t=task: self._publish(t, now))
                 continue
             if self._full():
                 return
@@ -543,7 +601,7 @@ class Daemon:
         if job.kill_requested and (r is None or r.exit_code != 0):
             self._finish_run(job, r, "killed")  # stays in reviewing; reviewed again later
             return
-        if r.rate_limited:
+        if r.rate_limited and not r.timed_out:
             self._finish_run(job, r, "rate_limited")
             self._cooldown(job, r, now)
             return
@@ -568,11 +626,35 @@ class Daemon:
                                f"Reviewer ({job.rung.vendor}) asked for:\n{notes}")
             return
         self._finish_run(job, r, "approve")
-        url = gitops.push_and_pr(Path(task.worktree), task.branch, task.title,
-                                 self._pr_body(task, job.rung, reasons))
+        self._approved[task.id] = (job.rung, reasons)
+        self._publish(task, now)
+
+    def _publish(self, task: Task, now: float) -> None:
+        """Push the approved branch and open (or find) its PR. A git or gh failure keeps the
+        task in 'reviewing' to try again on a later tick, without reviewing it again."""
+        reviewer, reasons = self._approved[task.id]
+        try:
+            url = gitops.push_and_pr(Path(task.worktree), task.branch, task.title,
+                                     self._pr_body(task, reviewer, reasons))
+        except GitError as e:
+            failures = self._publish_failures.get(task.id, (0, 0.0))[0] + 1
+            if failures >= MAX_PUBLISH_FAILURES:
+                self._forget_approval(task.id)
+                self._escalate(task.id, f"push or PR failed {failures} times: {e}")
+            else:
+                self._publish_failures[task.id] = (failures, now)
+                log.warning("task %s: push or PR failed (%d/%d), will retry: %s", task.id,
+                            failures, MAX_PUBLISH_FAILURES, e)
+            return
+        self._forget_approval(task.id)
         where = f"PR {url}" if url else f"no remote; branch {task.branch} is ready"
         self.store.transition(task.id, State.AWAITING_HUMAN,
-                              reason=f"approved by {job.rung.vendor}; {where}", pr_url=url)
+                              reason=f"approved by {reviewer.vendor}; {where}", pr_url=url,
+                              last_failure="")
+
+    def _forget_approval(self, task_id: int) -> None:
+        self._approved.pop(task_id, None)
+        self._publish_failures.pop(task_id, None)
 
     def _parse_verdict(self, job: _Job, r: RunResult) -> tuple[bool, list[str]]:
         try:

@@ -20,10 +20,11 @@ fi
 render() {
     "$PYTHON" - "$1" "$2" "$PYTHON" "$REPO" "$HOME" "$CONFIG" <<'PY'
 import re, sys
+from xml.sax.saxutils import escape
 src, dst, python, repo, home, config = sys.argv[1:7]
 values = {"PYTHON": python, "REPO": repo, "HOME": home, "CONFIG": config}
 text = open(src).read()
-text = re.sub(r"\{\{(\w+)\}\}", lambda m: values[m.group(1)], text)
+text = re.sub(r"\{\{(\w+)\}\}", lambda m: escape(values[m.group(1)]), text)
 open(dst, "w").write(text)
 PY
 }
@@ -32,8 +33,14 @@ for name in $LABELS; do
     label="com.machinations.$name"
     target="$AGENTS/$label.plist"
     render "$REPO/launchd/$label.plist.tmpl" "$target"
-    # Unload a previous copy first so re-running picks up changes.
+    # Unload a previous copy first so re-running picks up changes. bootout returns before
+    # the old job is gone, and bootstrap fails while it is still there: wait, up to 10 s.
     launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    tries=0
+    while launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 && [ "$tries" -lt 50 ]; do
+        sleep 0.2
+        tries=$((tries + 1))
+    done
     launchctl bootstrap "gui/$(id -u)" "$target"
     echo "loaded $label"
 done

@@ -1,3 +1,4 @@
+import os
 import subprocess
 import tempfile
 import unittest
@@ -168,7 +169,8 @@ class PushTests(GitopsBase):
     def test_pushes_only_branch_then_opens_pr(self):
         bare = self.add_origin()
         main_before = git(bare, "rev-parse", "main").strip()
-        with mock.patch.object(gitops, "_gh_pr_create", return_value="https://x/pr/1") as m:
+        with mock.patch.object(gitops, "_gh_existing_pr", return_value=None), \
+                mock.patch.object(gitops, "_gh_pr_create", return_value="https://x/pr/1") as m:
             url = gitops.push_and_pr(self.wt, self.branch, "title", "body")
         self.assertEqual(url, "https://x/pr/1")
         m.assert_called_once()
@@ -182,6 +184,141 @@ class PushTests(GitopsBase):
         self.assertNotIn("SECRET_TOKEN", env)
         self.assertIn("PATH", env)
         self.assertIn("HOME", env)
+
+
+class HookTests(GitopsBase):
+    """A worker can write files the daemon's own git commands would execute: hooks in a
+    hooksPath inside the worktree, or hooks already in the repo. The daemon runs none."""
+
+    HOOKS = ("pre-commit", "commit-msg", "post-commit", "post-checkout", "pre-push",
+             "reference-transaction")
+
+    def plant(self, hooks_dir: Path):
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        for name in self.HOOKS:
+            h = hooks_dir / name
+            h.write_text(f"#!/bin/sh\necho {name} >> '{self.marker}'\n")
+            h.chmod(0o755)
+
+    def setUp(self):
+        super().setUp()
+        self.marker = self.root / "hook-ran"
+        self.plant(self.path / ".git" / "hooks")
+
+    def test_commit_all_runs_no_repo_hook(self):
+        wt, _ = gitops.create_worktree(self.repo, 1, 1, self.home)
+        (wt / "a.txt").write_text("changed\n")
+        gitops.commit_all(wt, "work")
+        self.assertIn("a.txt", git(wt, "show", "--name-only", "--format=", "HEAD"))
+        self.assertFalse(self.marker.exists(), self.marker.read_text() if self.marker.exists() else "")
+
+    def test_commit_all_runs_no_worker_written_hook(self):
+        git(self.path, "config", "core.hooksPath", ".githooks")  # as husky sets it
+        wt, _ = gitops.create_worktree(self.repo, 1, 1, self.home)
+        self.plant(wt / ".githooks")  # what a worker can write
+        (wt / "a.txt").write_text("changed\n")
+        gitops.commit_all(wt, "work")
+        self.assertFalse(self.marker.exists())
+
+    def test_push_runs_no_pre_push_hook(self):
+        self.add_origin()
+        self.marker.unlink(missing_ok=True)  # the fixture's own push ran the hooks
+        git(self.path, "config", "core.hooksPath", ".githooks")
+        wt, branch = gitops.create_worktree(self.repo, 1, 1, self.home)
+        self.plant(wt / ".githooks")
+        (wt / "a.txt").write_text("changed\n")
+        gitops.commit_all(wt, "work")
+        with mock.patch.object(gitops, "_gh_existing_pr", return_value=None), \
+                mock.patch.object(gitops, "_gh_pr_create", return_value="https://x/pr/1"):
+            gitops.push_and_pr(wt, branch, "t", "b")
+        self.assertFalse(self.marker.exists())
+
+    def test_fsmonitor_command_is_not_run(self):
+        hook = self.root / "fsmon.sh"
+        hook.write_text(f"#!/bin/sh\necho fsmonitor >> '{self.marker}'\n")
+        hook.chmod(0o755)
+        git(self.path, "config", "core.fsmonitor", str(hook))
+        wt, _ = gitops.create_worktree(self.repo, 1, 1, self.home)
+        (wt / "a.txt").write_text("changed\n")
+        gitops.has_changes(wt, "main")
+        gitops.commit_all(wt, "work")
+        self.assertFalse(self.marker.exists())
+
+
+class TimeoutTests(GitopsBase):
+    def test_timeout_becomes_git_error(self):
+        boom = subprocess.TimeoutExpired(["git", "status"], 120)
+        with mock.patch.object(gitops.subprocess, "run", side_effect=boom):
+            with self.assertRaises(GitError) as cm:
+                gitops.has_changes(self.path, "main")
+        self.assertIn("timed out", str(cm.exception))
+
+    def test_every_call_has_a_timeout_and_network_calls_get_longer(self):
+        self.add_origin()
+        real = subprocess.run
+        seen = []
+
+        def spy(argv, **kw):
+            seen.append((argv, kw.get("timeout")))
+            return real(argv, **kw)
+
+        with mock.patch.object(gitops.subprocess, "run", side_effect=spy), \
+                mock.patch.object(gitops, "_gh_existing_pr", return_value=None), \
+                mock.patch.object(gitops, "_gh_pr_create", return_value="https://x/pr/1"):
+            wt, branch = gitops.create_worktree(self.repo, 1, 1, self.home)
+            (wt / "a.txt").write_text("changed\n")
+            gitops.commit_all(wt, "work")
+            gitops.push_and_pr(wt, branch, "t", "b")
+        self.assertTrue(seen)
+        for argv, timeout in seen:
+            sub = [a for a in argv[1:] if not a.startswith("-") and "=" not in a][0]
+            expected = 300 if sub in ("fetch", "push") else 120
+            self.assertEqual(timeout, expected, argv)
+        self.assertIn("fetch", [a for argv, _ in seen for a in argv])
+        self.assertIn("push", [a for argv, _ in seen for a in argv])
+
+
+class ExistingPrTests(GitopsBase):
+    """gh is a fake on PATH that records its argv and answers `pr list` from a file."""
+
+    def setUp(self):
+        super().setUp()
+        self.add_origin()
+        self.wt, self.branch = gitops.create_worktree(self.repo, 1, 1, self.home)
+        (self.wt / "a.txt").write_text("changed\n")
+        gitops.commit_all(self.wt, "work")
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        self.gh_log = self.root / "gh.log"
+        self.existing = self.root / "existing-pr"
+        gh = bindir / "gh"
+        gh.write_text(f"""#!/bin/sh
+echo "$@" >> '{self.gh_log}'
+case "$1 $2" in
+  "pr list") cat '{self.existing}' 2>/dev/null || true ;;
+  "pr create") echo "https://x/pr/new" ;;
+esac
+""")
+        gh.chmod(0o755)
+        patcher = mock.patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ.get('PATH', '')}"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def gh_calls(self):
+        return self.gh_log.read_text().splitlines() if self.gh_log.exists() else []
+
+    def test_reuses_an_open_pr_for_the_branch(self):
+        self.existing.write_text("https://x/pr/7\n")
+        self.assertEqual(gitops.push_and_pr(self.wt, self.branch, "t", "b"), "https://x/pr/7")
+        self.assertFalse([c for c in self.gh_calls() if c.startswith("pr create")])
+        [listing] = [c for c in self.gh_calls() if c.startswith("pr list")]
+        self.assertIn(f"--head {self.branch}", listing)
+
+    def test_creates_a_pr_when_none_exists_and_is_repeatable(self):
+        self.assertEqual(gitops.push_and_pr(self.wt, self.branch, "t", "b"), "https://x/pr/new")
+        self.existing.write_text("https://x/pr/new\n")
+        self.assertEqual(gitops.push_and_pr(self.wt, self.branch, "t", "b"), "https://x/pr/new")
+        self.assertEqual(len([c for c in self.gh_calls() if c.startswith("pr create")]), 1)
 
 
 if __name__ == "__main__":

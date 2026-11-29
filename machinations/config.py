@@ -1,3 +1,4 @@
+import math
 import os
 import tomllib
 from dataclasses import dataclass
@@ -72,13 +73,18 @@ def _path(value: str) -> Path:
 
 
 def _vendor(name: str, d: dict) -> VendorCfg:
-    return VendorCfg(
+    v = VendorCfg(
         bin=d.get("bin", name),
         max_concurrent=d.get("max_concurrent", 1),
         max_runs_per_window=d.get("max_runs_per_window", 100),
         window_seconds=d.get("window_seconds", 18000),
         reserve_fraction=d.get("reserve_fraction", 0.2),
     )
+    # The router's budget; at 0 the vendor could never run anything.
+    if math.floor(v.max_runs_per_window * (1 - v.reserve_fraction)) <= 0:
+        raise ConfigError(f"vendor {name!r}: max_runs_per_window {v.max_runs_per_window} with "
+                          f"reserve_fraction {v.reserve_fraction} leaves no runs per window")
+    return v
 
 
 def _repo(name: str, d: dict) -> RepoCfg:

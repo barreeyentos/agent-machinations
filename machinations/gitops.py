@@ -9,6 +9,9 @@ AUTHOR_EMAIL = "machinations@localhost"
 HANDOFF = "HANDOFF.md"
 _EXCLUDE_HANDOFF = [f":(exclude){HANDOFF}"]
 _FALLBACK_DEFAULTS = ("main", "master")
+NO_HOOKS = ("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false")
+TIMEOUT_S = 120
+NETWORK_TIMEOUT_S = 300  # fetch and push
 
 
 class GitError(Exception):
@@ -29,12 +32,15 @@ def _env() -> dict[str, str]:
     return env
 
 
-def _run(argv: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
+def _run(argv: list[str], cwd: Path, check: bool = True,
+         timeout: int = TIMEOUT_S) -> subprocess.CompletedProcess:
     if not Path(cwd).is_dir():
         raise GitError(f"directory does not exist: {cwd}")
     try:
         p = subprocess.run(argv, cwd=cwd, env=_env(), capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL)
+                           stdin=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise GitError(f"{' '.join(argv[:3])} timed out after {timeout}s") from e
     except OSError as e:
         raise GitError(f"cannot run {argv[0]}: {e}") from e
     if check and p.returncode != 0:
@@ -42,8 +48,11 @@ def _run(argv: list[str], cwd: Path, check: bool = True) -> subprocess.Completed
     return p
 
 
-def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return _run(["git", *args], cwd, check)
+def _git(cwd: Path, *args: str, check: bool = True,
+         timeout: int = TIMEOUT_S) -> subprocess.CompletedProcess:
+    # Hooks and fsmonitor are commands a worker could plant (a hooksPath inside the worktree,
+    # say); the daemon's git runs outside every sandbox, so it runs none of them.
+    return _run(["git", *NO_HOOKS, *args], cwd, check, timeout)
 
 
 def _has_origin(cwd: Path) -> bool:
@@ -73,7 +82,7 @@ def create_worktree(repo: RepoCfg, task_id: int, attempt: int, home: Path) -> tu
     branch = f"mach/{name}"
     base = base_ref(repo)
     if base.startswith("origin/"):
-        _git(repo_path, "fetch", "origin")
+        _git(repo_path, "fetch", "origin", timeout=NETWORK_TIMEOUT_S)
     if not _ref_exists(repo_path, base):
         raise GitError(f"default branch {repo.default_branch!r} not found in {repo_path} (looked for {base})")
     wt = Path(home) / "worktrees" / repo.name / name
@@ -100,7 +109,7 @@ def commit_all(worktree: Path, message: str) -> None:
     if _git(worktree, "diff", "--cached", "--quiet", check=False).returncode == 0:
         return
     _git(worktree, "-c", f"user.name={AUTHOR_NAME}", "-c", f"user.email={AUTHOR_EMAIL}",
-         "-c", "commit.gpgsign=false", "commit", "-q", "-m", message)
+         "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", message)
 
 
 def _default_branches(worktree: Path) -> set[str]:
@@ -113,6 +122,13 @@ def _default_branches(worktree: Path) -> set[str]:
         if line.startswith("ref: refs/heads/"):
             names.add(line.split()[1].removeprefix("refs/heads/"))
     return names
+
+
+def _gh_existing_pr(worktree: Path, branch: str) -> str | None:
+    p = _run(["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url",
+              "--jq", ".[0].url // empty"], worktree)
+    url = p.stdout.strip()
+    return url.splitlines()[-1].strip() if url else None
 
 
 def _gh_pr_create(worktree: Path, branch: str, title: str, body: str) -> str:
@@ -128,8 +144,10 @@ def push_and_pr(worktree: Path, branch: str, title: str, body: str) -> str | Non
         return None
     if branch in _default_branches(worktree):
         raise GitError(f"refusing to push default branch {branch!r}")
-    _git(worktree, "push", "origin", f"refs/heads/{branch}:refs/heads/{branch}")
-    return _gh_pr_create(worktree, branch, title, body)
+    _git(worktree, "push", "--no-verify", "origin", f"refs/heads/{branch}:refs/heads/{branch}",
+         timeout=NETWORK_TIMEOUT_S)
+    # A retry after a push or PR that half-worked: reuse the PR already open for the branch.
+    return _gh_existing_pr(worktree, branch) or _gh_pr_create(worktree, branch, title, body)
 
 
 def pr_merged(repo_path: Path, pr_url: str) -> bool:

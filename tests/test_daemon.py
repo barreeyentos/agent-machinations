@@ -2,6 +2,7 @@ import contextlib
 import dataclasses
 import io
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -9,9 +10,11 @@ from pathlib import Path
 from unittest import mock
 
 from machinations import daemon as daemon_mod
+from machinations.adapters import RunResult
 from machinations.cli import KILL_FILE, PAUSE_FILE
 from machinations.config import RepoCfg, Rung
 from machinations.daemon import Daemon
+from machinations.gitops import GitError
 from machinations.model import State
 
 from tests.helpers import (FakeClock, calls, envs, git, make_env, message, rate_limited,
@@ -71,6 +74,16 @@ class DaemonTestBase(unittest.TestCase):
 
     def touch(self, name):
         (self.cfg.home / name).touch()
+
+    def wait_for_job_pid(self, d, tid, kind, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            d.tick()
+            job = d._jobs.get(tid)
+            if job is not None and job.kind == kind and job.pid:
+                return job
+            time.sleep(0.05)
+        self.fail(f"no {kind} job with a pid for task {tid}")
 
 
 class HappyPathTests(DaemonTestBase):
@@ -158,6 +171,7 @@ class FailureTests(DaemonTestBase):
         self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("work", "claude", "ok"),
                                           ("review", "codex", "approve")])
         self.assertEqual(t.branch, f"mach/{tid}-a2")
+        self.assertEqual(t.last_failure, "")  # the old verify failure no longer applies
 
     def test_three_failures_escalate(self):
         for v in ("codex", "claude", "agy"):
@@ -336,6 +350,111 @@ class FailureTests(DaemonTestBase):
             self.assertIn("TAIL-MARK", t.summary)
             self.assertNotIn("compress", [k for k, _, _ in self.runs(tid)])
 
+    def test_timed_out_run_with_rate_limit_text_is_an_attempt(self):
+        killed = RunResult(exit_code=-15, final_message="", tokens=None, rate_limited=True,
+                           reset_at=None, timed_out=True)
+        tid = self.add()
+        d = self.daemon()
+        with mock.patch.object(daemon_mod.adapters, "run", return_value=killed):
+            d.tick()
+            self.touch(PAUSE_FILE)
+            d.drain()
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.QUEUED)
+        self.assertEqual((t.attempts, t.ladder_step), (1, 1))
+        self.assertTrue(t.last_failure.startswith("worker timed out"))
+        self.assertIsNone(self.store.cooldown_until("codex"))
+        self.assertEqual(self.runs(tid), [("work", "codex", "timeout")])
+
+    def test_five_rate_limits_in_a_row_escalate(self):
+        self.script("codex", rate_limited())
+        tid = self.add(pinned_vendor="codex")
+        d = self.daemon()
+        for _ in range(7):
+            self.settle(d)
+            if self.store.get(tid).state == State.ESCALATED:
+                break
+            self.clock.advance(901)
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.ESCALATED)
+        self.assertEqual(self.reasons(tid)[-1], "rate limited 5 times in a row")
+        self.assertEqual(self.runs(tid), [("work", "codex", "rate_limited")] * 5)
+        self.assertEqual(t.attempts, 0)
+
+    def test_verify_runs_sandboxed_with_the_repos_caches(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        real = daemon_mod.run_verify
+        with mock.patch.object(daemon_mod, "run_verify", wraps=real) as spy:
+            tid = self.add()
+            self.settle(self.daemon())
+        self.assertEqual(self.store.get(tid).state, State.AWAITING_HUMAN)
+        [c] = spy.call_args_list
+        self.assertEqual(list(c.kwargs["writable"]), self.cfg.repos["demo"].writable_caches)
+        self.assertTrue(callable(c.kwargs["on_start"]))
+
+    def test_verify_writing_outside_its_envelope_fails(self):
+        import shutil
+        outside = Path(tempfile.mkdtemp(prefix=".mach-daemon-test-", dir=Path.home()))
+        self.addCleanup(shutil.rmtree, outside, True)
+        if os.path.realpath(outside).startswith(("/private/tmp", "/private/var/folders")):
+            self.skipTest("home is inside a temp area")
+        self.script("codex", work())
+        tid = self.add(verify=f"echo x > '{outside}/escaped'")
+        d = self.daemon()
+        d.tick()
+        d.drain()
+        self.touch(PAUSE_FILE)
+        d.drain()
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.QUEUED)
+        self.assertTrue(t.last_failure.startswith("verify failed"), t.last_failure)
+        self.assertFalse((outside / "escaped").exists())
+
+
+class PublishTests(DaemonTestBase):
+    def test_push_failure_stays_reviewing_and_retries_without_a_new_review(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude", True, ["fine"]))
+        tid = self.add()
+        d = self.daemon()
+        with mock.patch.object(daemon_mod.gitops, "push_and_pr",
+                               side_effect=[GitError("network is down"), "https://x/pr/3"]) as m:
+            self.settle(d)
+            t = self.store.get(tid)
+            self.assertEqual(t.state, State.REVIEWING)
+            self.assertEqual(m.call_count, 1)
+            d.tick()
+            self.assertEqual(m.call_count, 1)  # not on every tick
+            self.clock.advance(daemon_mod.PUBLISH_RETRY_INTERVAL_S + 1)
+            d.tick()
+            self.assertEqual(m.call_count, 2)
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.AWAITING_HUMAN)
+        self.assertEqual(t.pr_url, "https://x/pr/3")
+        self.assertEqual(len(calls(self.tmp, "claude")), 1)  # the review was not run again
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("review", "claude", "approve")])
+
+    def test_push_failing_five_times_escalates_with_the_error(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        tid = self.add()
+        d = self.daemon()
+        with mock.patch.object(daemon_mod.gitops, "push_and_pr",
+                               side_effect=GitError("remote: permission denied")) as m:
+            self.settle(d)
+            for _ in range(8):
+                if self.store.get(tid).state != State.REVIEWING:
+                    break
+                self.clock.advance(daemon_mod.PUBLISH_RETRY_INTERVAL_S + 1)
+                d.tick()
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.ESCALATED)
+        self.assertEqual(m.call_count, 5)
+        self.assertIn("remote: permission denied", self.reasons(tid)[-1])
+        self.assertIn("5", self.reasons(tid)[-1])
+        self.assertEqual(len(calls(self.tmp, "claude")), 1)
+
 
 class ControlTests(DaemonTestBase):
     def test_awaiting_approval_is_not_dispatched(self):
@@ -413,7 +532,8 @@ class ControlTests(DaemonTestBase):
         self.assertEqual(t.state, State.QUEUED)
         self.assertEqual(t.last_failure, "daemon restarted mid-run")
         self.assertEqual(t.attempts, 1)
-        d1.close()  # the old process is gone; its result is never reaped
+        d1._jobs.clear()  # the old process is gone; its result is never reaped
+        d1.close()
         self.settle(d2)
         t = self.store.get(tid)
         self.assertEqual(t.state, State.AWAITING_HUMAN)
@@ -435,6 +555,7 @@ class ControlTests(DaemonTestBase):
         d2 = self.daemon()
         d2.recover()
         self.assertEqual(self.store.get(tid).state, State.REVIEWING)
+        d1._jobs.clear()
         d1.close()
         self.settle(d2)
         t = self.store.get(tid)
@@ -442,6 +563,100 @@ class ControlTests(DaemonTestBase):
         self.assertEqual((t.attempts, t.review_retries), (1, 0))
         self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("review", "claude", "orphaned"),
                                           ("review", "claude", "approve")])
+
+    def test_kill_file_stops_a_running_verify_without_costing_an_attempt(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        tid = self.add(verify="if [ -e go ]; then grep -q good result.txt; else sleep 30; fi")
+        d = self.daemon()
+        self.wait_for_job_pid(d, tid, "verify")
+        self.touch(PAUSE_FILE)
+        self.touch(KILL_FILE)
+        start = time.monotonic()
+        d.tick()
+        d.drain(timeout=10)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(d.in_flight, 0)
+        t = self.store.get(tid)
+        self.assertEqual((t.state, t.attempts), (State.VERIFYING, 1))
+        (Path(t.worktree) / "go").touch()
+        (self.cfg.home / PAUSE_FILE).unlink()
+        self.settle(d)
+        t = self.store.get(tid)
+        self.assertEqual((t.state, t.attempts), (State.AWAITING_HUMAN, 1))
+
+    def test_cancel_kills_a_running_verify(self):
+        self.script("codex", work())
+        tid = self.add(verify="sleep 30")
+        d = self.daemon()
+        self.wait_for_job_pid(d, tid, "verify")
+        self.store.transition(tid, State.CANCELLED, reason="cancel by human")
+        start = time.monotonic()
+        d.tick()
+        d.drain(timeout=10)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(d.in_flight, 0)
+        self.assertEqual(self.store.get(tid).state, State.CANCELLED)
+
+    def test_close_returns_a_running_worker_without_costing_an_attempt(self):
+        self.script("codex", work(sleep=30))
+        tid = self.add()
+        d = self.daemon()
+        d.tick()
+        self.wait_for_call("codex")
+        start = time.monotonic()
+        d.close()
+        self.assertLess(time.monotonic() - start, 10)
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.QUEUED)
+        self.assertEqual((t.attempts, t.ladder_step), (0, 0))
+        self.assertEqual(self.runs(tid), [("work", "codex", "killed")])
+        self.assertEqual(self.store.open_runs(), [])
+
+    def test_close_leaves_a_running_review_in_reviewing(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude", sleep=30))
+        tid = self.add()
+        d = self.daemon()
+        self.wait_for_job_pid(d, tid, "review")
+        d.close()
+        t = self.store.get(tid)
+        self.assertEqual((t.state, t.attempts, t.review_retries), (State.REVIEWING, 1, 0))
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("review", "claude", "killed")])
+
+    def test_close_reaps_finished_jobs_and_restart_resumes_verify(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        tid = self.add()
+        d1 = self.daemon()
+        d1.tick()
+        job = d1._jobs[tid]
+        job.future.result(timeout=20)
+        d1.close()
+        t = self.store.get(tid)
+        self.assertEqual((t.state, t.attempts), (State.VERIFYING, 1))
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok")])
+        d2 = self.daemon()
+        d2.recover()
+        self.assertEqual(self.store.get(tid).state, State.VERIFYING)  # verify is free to redo
+        self.settle(d2)
+        t = self.store.get(tid)
+        self.assertEqual((t.state, t.attempts), (State.AWAITING_HUMAN, 1))
+
+    def test_recover_kills_orphaned_process_groups_it_led(self):
+        tid = self.add()
+        self.store.transition(tid, State.RUNNING, reason="test", attempts=1)
+        leader = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+        member = subprocess.Popen(["/bin/sleep", "30"])  # pid not leading a group
+        self.addCleanup(leader.kill)
+        self.addCleanup(member.kill)
+        for pid in (leader.pid, member.pid):
+            rid = self.store.start_run(tid, "work", 1, "codex", "m", "low")
+            self.store.set_run_pid(rid, pid)
+        self.daemon().recover()
+        self.assertEqual(leader.wait(5), -15)
+        self.assertIsNone(member.poll())
+        self.assertEqual([r.outcome for r in self.store.runs(tid)], ["orphaned", "orphaned"])
 
     def test_second_daemon_refuses_lock(self):
         tid = self.add()
@@ -467,11 +682,12 @@ class ControlTests(DaemonTestBase):
             tid = self.add(verify=f"env > {env_file}; grep -q good result.txt")
             self.settle(self.daemon())
         self.assertEqual(self.store.get(tid).state, State.AWAITING_HUMAN)
-        allowed = set(self.cfg.env_allow)
+        allowed = set(self.cfg.env_allow) | set(daemon_mod.adapters.base.GIT_LOCKDOWN)
         self.assertEqual(spy.call_count, 2)
         for c in spy.call_args_list:
             env = c.args[2]
-            self.assertEqual(set(env), allowed & set(os.environ))
+            self.assertEqual(set(env), (set(self.cfg.env_allow) & set(os.environ))
+                             | set(daemon_mod.adapters.base.GIT_LOCKDOWN))
         # What the child saw. macOS CoreFoundation sets __CF_USER_TEXT_ENCODING inside the
         # interpreter process itself; nothing else may appear.
         for vendor in ("codex", "claude"):

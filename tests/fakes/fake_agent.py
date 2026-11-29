@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Fake vendor CLI. Behaviour comes from $FAKE_AGENT_SCRIPT: a JSON list consumed one entry
 per invocation: {"exit": int, "stdout": str, "stderr": str, "write": {relpath: content},
-"sleep": float}. The position persists in a sibling file '<script>.pos'. Every invocation's
+"sleep": float, "spawn": [argv], "spawn_pidfile": path}. "spawn" starts a background child
+in the fake's own process group and writes its pid to "spawn_pidfile". The position persists in a sibling file '<script>.pos'. Every invocation's
 argv and stdin are appended to '<script>.calls' as one JSON line."""
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -28,6 +30,10 @@ def main() -> int:
         target = Path(os.getcwd()) / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content)
+    if entry.get("spawn"):
+        child = subprocess.Popen(entry["spawn"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        Path(entry["spawn_pidfile"]).write_text(str(child.pid))
     if entry.get("sleep"):
         time.sleep(entry["sleep"])
     sys.stdout.write(entry.get("stdout", ""))
