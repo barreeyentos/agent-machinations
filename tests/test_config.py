@@ -1,0 +1,96 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from machinations.config import ConfigError, Rung, default_config_path, load_config
+
+ROOT = Path(__file__).resolve().parent.parent
+EXAMPLE = ROOT / "config.example.toml"
+
+MINIMAL = """
+home = "{home}"
+
+[vendors.claude]
+bin = "claude"
+[vendors.codex]
+bin = "codex"
+
+[repos.self]
+path = "{home}/repo"
+
+[routing]
+feature = [{{vendor = "codex", model = "m", effort = "low"}}]
+review = [{{vendor = "claude", model = "m", effort = "low"}}]
+compress = [{{vendor = "claude", model = "m", effort = "low"}}]
+"""
+
+
+class ConfigTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, text: str) -> Path:
+        p = self.dir / "config.toml"
+        p.write_text(text)
+        return p
+
+    def test_example_file_loads(self):
+        cfg = load_config(EXAMPLE)
+        self.assertEqual(set(cfg.vendors), {"claude", "codex", "agy"})
+        for cls in ("feature", "bugfix", "docs", "research", "reflect", "review", "compress"):
+            self.assertIn(cls, cfg.routing)
+            self.assertTrue(all(isinstance(r, Rung) for r in cfg.routing[cls]))
+        self.assertEqual(cfg.risky_classes, frozenset({"infra"}))
+        self.assertEqual(cfg.review_only_classes, frozenset({"docs", "research"}))
+        self.assertEqual(cfg.env_allow, ["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL"])
+        self.assertEqual(cfg.max_attempts, 3)
+        self.assertEqual(cfg.review_wait_limit_s, 86400)
+        self.assertTrue(cfg.home.is_absolute())
+        self.assertIn("self", cfg.repos)
+
+    def test_minimal_file_gets_defaults(self):
+        cfg = load_config(self.write(MINIMAL.format(home=self.dir)))
+        self.assertEqual(cfg.home, self.dir)
+        self.assertEqual(cfg.db_path, self.dir / "mach.db")
+        repo = cfg.repos["self"]
+        self.assertEqual((repo.name, repo.path, repo.default_branch), ("self", self.dir / "repo", "main"))
+        self.assertEqual((repo.verify, repo.writable_caches, repo.notes), ({}, [], ""))
+        self.assertEqual(cfg.vendors["codex"].bin, "codex")
+        self.assertEqual(cfg.routing["feature"], [Rung("codex", "m", "low")])
+        self.assertEqual((cfg.max_workers, cfg.tick_seconds), (3, 30))
+
+    def test_missing_review_route_raises(self):
+        text = MINIMAL.format(home=self.dir).replace("review = ", "nope = ")
+        with self.assertRaises(ConfigError):
+            load_config(self.write(text))
+
+    def test_missing_compress_route_raises(self):
+        text = MINIMAL.format(home=self.dir).replace("compress = ", "nope = ")
+        with self.assertRaises(ConfigError):
+            load_config(self.write(text))
+
+    def test_rung_with_unknown_vendor_raises(self):
+        text = MINIMAL.format(home=self.dir).replace('vendor = "codex"', 'vendor = "gemini"')
+        with self.assertRaises(ConfigError):
+            load_config(self.write(text))
+
+    def test_bad_toml_raises_config_error(self):
+        with self.assertRaises(ConfigError):
+            load_config(self.write("this is = = not toml"))
+
+    def test_default_config_path(self):
+        with mock.patch.dict(os.environ, {"MACH_CONFIG": str(self.dir / "c.toml")}):
+            self.assertEqual(default_config_path(), self.dir / "c.toml")
+        env = {k: v for k, v in os.environ.items() if k != "MACH_CONFIG"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(default_config_path(), Path.home() / ".machinations" / "config.toml")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,90 @@
+# machinations config. Copy to ~/.machinations/config.toml (or point $MACH_CONFIG at it).
+# Paths accept ~. Any top-level tunable left out takes the default shown here.
+
+home = "~/.machinations"
+
+env_allow = ["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL"]
+risky_classes = ["infra"]
+review_only_classes = ["docs", "research"]
+
+max_attempts = 3
+max_review_retries = 2
+max_workers = 3
+review_wait_limit_s = 86400
+worker_timeout_s = 3600
+verify_timeout_s = 900
+summary_cap_chars = 4000
+failure_cap_chars = 6000
+tick_seconds = 30
+
+# Vendors. Caps keep the daemon from draining a subscription you also use by hand:
+# at most floor(max_runs_per_window * (1 - reserve_fraction)) runs per window_seconds.
+[vendors.claude]
+bin = "claude"
+max_concurrent = 1
+max_runs_per_window = 40
+window_seconds = 18000
+reserve_fraction = 0.3
+
+[vendors.codex]
+bin = "codex"
+max_concurrent = 1
+max_runs_per_window = 40
+window_seconds = 18000
+reserve_fraction = 0.3
+
+[vendors.agy]
+bin = "agy"
+max_concurrent = 1
+max_runs_per_window = 40
+window_seconds = 18000
+reserve_fraction = 0.3
+
+# Repos. verify names are referenced from tasks as "@name".
+[repos.self]
+path = "~/Development/agent-machinations"
+default_branch = "main"
+writable_caches = []
+notes = "The control plane itself. Python 3.14, standard library only."
+
+[repos.self.verify]
+test = "python3 -m unittest discover -s tests"
+
+# Routing: task class -> ladder of rungs, cheapest first. A failed attempt moves one rung up.
+# 'review' and 'compress' are required. Model names are placeholders until the adapters
+# are confirmed against each CLI's --help.
+[routing]
+feature = [
+  { vendor = "codex", model = "gpt-5-codex", effort = "medium" },
+  { vendor = "claude", model = "sonnet", effort = "medium" },
+  { vendor = "claude", model = "opus", effort = "high" },
+]
+bugfix = [
+  { vendor = "codex", model = "gpt-5-codex", effort = "medium" },
+  { vendor = "claude", model = "sonnet", effort = "medium" },
+  { vendor = "claude", model = "opus", effort = "high" },
+]
+infra = [
+  { vendor = "claude", model = "sonnet", effort = "medium" },
+  { vendor = "claude", model = "opus", effort = "high" },
+]
+docs = [
+  { vendor = "agy", model = "gemini-flash", effort = "low" },
+  { vendor = "claude", model = "sonnet", effort = "low" },
+]
+research = [
+  { vendor = "agy", model = "gemini-pro", effort = "medium" },
+  { vendor = "claude", model = "sonnet", effort = "medium" },
+]
+reflect = [
+  { vendor = "claude", model = "opus", effort = "high" },
+]
+review = [
+  { vendor = "codex", model = "gpt-5-codex", effort = "high" },
+  { vendor = "claude", model = "opus", effort = "high" },
+  { vendor = "agy", model = "gemini-pro", effort = "high" },
+]
+compress = [
+  { vendor = "claude", model = "haiku", effort = "low" },
+  { vendor = "agy", model = "gemini-flash", effort = "low" },
+]

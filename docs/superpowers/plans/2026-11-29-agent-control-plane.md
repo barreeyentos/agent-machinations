@@ -475,3 +475,17 @@ Rules:
 - [ ] **Step 1:** Run `python3 -m unittest discover -s tests -v` and confirm zero failures.
 - [ ] **Step 2:** Review the whole tree against the spec and the Global Constraints. Grep for `shell=True`, `os.environ` outside `scrubbed_env`, `dangerously`, `--continue`, `--resume`, `git merge`, `git rebase`, and any non-stdlib import. Report each finding with file and line; fix confirmed ones with a test.
 - [ ] **Step 3 (coordinator, with real CLIs):** in a scratch repo under the scratchpad, register it, add one trivial task per vendor (`--vendor`), run `Daemon.tick()` until each settles, and confirm each ends at `awaiting_human` with a branch whose verify command passes. Record the real flags and any rate-limit wording in `docs/adapters.md`.
+
+---
+
+## Addendum after Task 1 (binding for Tasks 2 to 8)
+
+- Open the database as `Store(cfg.db_path)` (`cfg.home / "mach.db"`). Never invent another path.
+- `Store(path, *, clock=time.time)`: the store stamps times with its own clock. Tests that use a fake clock must give the same clock to the `Store` and the `Daemon`.
+- `Store.close()` exists; tests call it in teardown.
+- `transition`/`update` accept only these fields: `repo, cls, title, statement, acceptance, verify_cmd, attempts, ladder_step, review_retries, pinned_vendor, author_vendor, branch, worktree, summary, last_failure, pr_url`. Anything else raises `TypeError`.
+- `cooldown_until` returns the stored time even when it has passed; compare with `now`.
+- `runs_since` counts runs of every kind.
+- Ledger rows are dicts with keys `id, ts, kind, task_id, run_id, vendor, from_state, to_state, reason`; `kind` is `transition`, `run` or `cooldown`.
+- `InvalidTransition` message: `task N: <from> -> <to> not allowed`. A missing task raises `KeyError`.
+- Config TOML: `[vendors.<name>]` (`bin`, `max_concurrent`, `max_runs_per_window`, `window_seconds`, `reserve_fraction`), `[repos.<name>]` (`path`, `default_branch`, `writable_caches`, `notes`) with `[repos.<name>.verify]`, and `[routing]` with `<class> = [{ vendor, model, effort }, ...]`. See `config.example.toml` and `machinations/config.py`.

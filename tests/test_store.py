@@ -1,0 +1,176 @@
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from machinations.model import TRANSITIONS, InvalidTransition, State
+from machinations.store import Store
+
+ARGS = dict(
+    repo="self",
+    cls="feature",
+    title="t",
+    statement="do it",
+    acceptance="it is done",
+    verify_cmd="@test",
+)
+
+
+class StoreTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "mach.db"
+        self.store = Store(self.path)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_new_task_starts_queued_with_defaults(self):
+        t = self.store.add_task(**ARGS)
+        self.assertEqual(t.state, State.QUEUED)
+        self.assertEqual((t.attempts, t.ladder_step, t.review_retries), (0, 0, 0))
+        self.assertEqual((t.summary, t.last_failure), ("", ""))
+        self.assertIsNone(t.pr_url)
+        self.assertEqual(self.store.get(t.id), t)
+
+    def test_risky_task_starts_awaiting_approval(self):
+        t = self.store.add_task(**ARGS, needs_approval=True)
+        self.assertEqual(t.state, State.AWAITING_APPROVAL)
+
+    def test_get_missing_raises_keyerror(self):
+        with self.assertRaises(KeyError):
+            self.store.get(999)
+
+    def test_invalid_transition_raises_and_changes_nothing(self):
+        t = self.store.add_task(**ARGS)
+        with self.assertRaises(InvalidTransition):
+            self.store.transition(t.id, State.DONE, reason="x")
+        self.assertEqual(self.store.get(t.id).state, State.QUEUED)
+        self.assertEqual(len(self.store.ledger(task_id=t.id)), 1)  # the add only
+
+    def test_transition_writes_ledger_and_fields(self):
+        t = self.store.add_task(**ARGS)
+        t = self.store.transition(
+            t.id, State.RUNNING, reason="dispatch", attempts=1, author_vendor="codex"
+        )
+        self.assertEqual((t.attempts, t.author_vendor), (1, "codex"))
+        row = self.store.ledger(task_id=t.id)[-1]
+        self.assertEqual(row["to_state"], "running")
+        self.assertEqual(row["from_state"], "queued")
+        self.assertEqual(row["reason"], "dispatch")
+
+    def test_transition_unknown_field_raises(self):
+        t = self.store.add_task(**ARGS)
+        with self.assertRaises(TypeError):
+            self.store.transition(t.id, State.RUNNING, reason="x", bogus=1)
+        self.assertEqual(self.store.get(t.id).state, State.QUEUED)
+
+    def test_update_changes_fields_not_state(self):
+        t = self.store.add_task(**ARGS)
+        t = self.store.update(t.id, summary="s", branch="mach/1-a1")
+        self.assertEqual((t.summary, t.branch, t.state), ("s", "mach/1-a1", State.QUEUED))
+        with self.assertRaises(TypeError):
+            self.store.update(t.id, state=State.DONE)
+
+    def test_list_filters_states_oldest_first(self):
+        a = self.store.add_task(**ARGS)
+        b = self.store.add_task(**ARGS, needs_approval=True)
+        c = self.store.add_task(**ARGS)
+        self.assertEqual([t.id for t in self.store.list()], [a.id, b.id, c.id])
+        self.assertEqual([t.id for t in self.store.list([State.QUEUED])], [a.id, c.id])
+
+    def test_every_state_has_a_transitions_entry(self):
+        self.assertEqual(set(TRANSITIONS), set(State))
+        self.assertEqual(TRANSITIONS[State.DONE], frozenset())
+        self.assertEqual(TRANSITIONS[State.CANCELLED], frozenset())
+        for s, targets in TRANSITIONS.items():
+            self.assertIsInstance(targets, frozenset)
+            if s not in (State.DONE, State.CANCELLED):
+                self.assertIn(State.CANCELLED, targets)
+        self.assertEqual(State.AWAITING_HUMAN.value, "awaiting_human")
+
+    def test_runs_lifecycle(self):
+        t = self.store.add_task(**ARGS)
+        rid = self.store.start_run(t.id, "work", 1, "codex", "m", "low")
+        self.store.set_run_pid(rid, 4242)
+        [run] = self.store.open_runs()
+        self.assertEqual((run.id, run.pid, run.kind, run.vendor), (rid, 4242, "work", "codex"))
+        self.assertIsNone(run.ended)
+        self.store.finish_run(rid, exit_code=0, outcome="ok", tokens=12)
+        self.assertEqual(self.store.open_runs(), [])
+        row = self.store.ledger(task_id=t.id)[-1]
+        self.assertEqual((row["run_id"], row["vendor"]), (rid, "codex"))
+
+    def test_runs_since_counts_only_that_vendor_in_window(self):
+        now = [1000.0]
+        store = Store(Path(self.tmp.name) / "clock.db", clock=lambda: now[0])
+        t = store.add_task(**ARGS)
+        store.start_run(t.id, "work", 1, "codex", "m", "low")
+        now[0] = 2000.0
+        store.start_run(t.id, "work", 2, "codex", "m", "low")
+        store.start_run(t.id, "review", 2, "claude", "m", "low")
+        self.assertEqual(store.runs_since("codex", 1500.0), 1)
+        self.assertEqual(store.runs_since("codex", 0.0), 2)
+        self.assertEqual(store.runs_since("claude", 1500.0), 1)
+        self.assertEqual(store.runs_since("agy", 0.0), 0)
+        store.close()
+
+    def test_cooldown_roundtrip(self):
+        self.assertIsNone(self.store.cooldown_until("claude"))
+        self.store.set_cooldown("claude", 5000.0, "rate limited")
+        self.assertEqual(self.store.cooldown_until("claude"), 5000.0)
+        self.store.set_cooldown("claude", 6000.0, "again")
+        self.assertEqual(self.store.cooldown_until("claude"), 6000.0)
+        self.assertIsNone(self.store.cooldown_until("codex"))
+        row = self.store.ledger()[-1]
+        self.assertEqual((row["vendor"], row["reason"]), ("claude", "again"))
+
+    def test_ledger_since_filter(self):
+        now = [100.0]
+        store = Store(Path(self.tmp.name) / "clock.db", clock=lambda: now[0])
+        t = store.add_task(**ARGS)
+        now[0] = 200.0
+        store.transition(t.id, State.RUNNING, reason="dispatch")
+        self.assertEqual([r["to_state"] for r in store.ledger(since=150.0)], ["running"])
+        self.assertEqual(store.get(t.id).state_since, 200.0)
+        self.assertEqual(store.get(t.id).created, 100.0)
+        store.close()
+
+    def test_reopen_same_file_keeps_tasks(self):
+        t = self.store.add_task(**ARGS)
+        self.store.set_cooldown("agy", 10.0, "x")
+        self.store.close()
+        self.store = Store(self.path)
+        self.assertEqual(self.store.get(t.id), t)
+        self.assertEqual(self.store.cooldown_until("agy"), 10.0)
+
+    def test_concurrent_transitions_from_threads_do_not_corrupt(self):
+        tasks = [self.store.add_task(**ARGS) for _ in range(50)]
+        wins = []
+        errors = []
+
+        def worker():
+            for t in tasks:
+                try:
+                    self.store.transition(t.id, State.RUNNING, reason="dispatch", attempts=1)
+                    wins.append(t.id)
+                except InvalidTransition:
+                    pass
+                except Exception as e:  # anything else is corruption
+                    errors.append(e)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(wins), sorted(t.id for t in tasks))
+        self.assertEqual(len(self.store.list([State.RUNNING])), 50)
+        for t in tasks:
+            self.assertEqual(len(self.store.ledger(task_id=t.id)), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
