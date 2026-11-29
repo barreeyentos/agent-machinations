@@ -23,6 +23,22 @@ Add a section to the config. The verify names are what tasks refer to as `@name`
     [repos.myapp.verify]
     test = "npm test"
 
+## Repo documents
+
+Briefs point workers and reviewers to these files at the repo root, when they exist, and say when to read each. Their contents are never pasted into a brief.
+
+- `AGENTS.md`: build and test commands, conventions, what not to touch.
+- `CLAUDE.md`: one line, `@AGENTS.md`, so Claude Code loads the same file.
+- `ARCHITECTURE.md`: components, boundaries, data flow, invariants, security notes, glossary.
+- `REQUIREMENTS.md`: end-to-end requirements, each with an ID (R1, R2, ...) and the check that proves it.
+- `VERIFY.md`: how to prove a change works beyond unit tests (launching the app, simulators or devices, end-to-end flows).
+- `DECISIONS.md`: a short log of decisions and why.
+- `PITFALLS.md`: recurring mistakes in this repo.
+
+`AGENTS.md`, `CLAUDE.md`, `REQUIREMENTS.md` and `VERIFY.md` are protected (`protected_paths` in the config). They say what done means and how to prove it, so a worker that could edit them could move its own goalposts. An attempt that changes one fails like a failed verify, whether it edited, staged, committed, renamed or deleted the file, and the next brief tells the worker to report needed changes under `## Unresolved` instead. Tasks in `protected_exempt_classes` (`docs` and `reflect` by default) may edit them; their changes still go through review and your merge. Reviewers are told to request changes when a diff breaks a requirement in `REQUIREMENTS.md` or an invariant in `ARCHITECTURE.md`.
+
+`mach repo init NAME` writes a starter for each of the seven that does not exist yet in a registered repo. It never overwrites a file and runs no git; fill the files in and commit them yourself. `--mobile` appends Android and iOS rules (`templates/repo/AGENTS.mobile.md`) to the `AGENTS.md` it writes.
+
 ## Add a task
 
     mach add --repo myapp --class feature --title "Add rate limiting" \
@@ -38,7 +54,7 @@ Add a section to the config. The verify names are what tasks refer to as `@name`
 4. `reviewing`: a different vendor reads the diff and returns approve or changes.
 5. `awaiting_human`: the daemon has pushed the branch and opened a PR (or recorded the branch if there is no PR). You merge it. When `gh` sees the merge, the task becomes `done`.
 
-A failed verify or a "changes" verdict counts as an attempt and moves the task one rung up the ladder. After 3 attempts it becomes `escalated`. Rate limits are not attempts; the vendor goes on cooldown, and a task rate limited 5 times in a row escalates. After fixing the cause, `mach retry ID` requeues an escalated task, or an `awaiting_human` one with `--rebase`. `mach cancel ID` and `mach done ID` close tasks by hand.
+A failed verify, a change to a protected file or a "changes" verdict counts as an attempt and moves the task one rung up the ladder. After 3 attempts it becomes `escalated`. Rate limits are not attempts; the vendor goes on cooldown, and a task rate limited 5 times in a row escalates. After fixing the cause, `mach retry ID` requeues an escalated task, or an `awaiting_human` one with `--rebase`. `mach cancel ID` and `mach done ID` close tasks by hand.
 
 ## The digest
 

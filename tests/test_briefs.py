@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import tempfile
 import unittest
@@ -55,11 +56,130 @@ class WorkBriefTests(unittest.TestCase):
         self.assertIn("none", b.lower())
 
     def test_practices_short(self):
-        self.assertLess(len(briefs.PRACTICES_PATH.read_text().splitlines()), 40)
+        # Sent with every work brief, so it must stay small: a page, not a handbook.
+        text = briefs.PRACTICES_PATH.read_text()
+        self.assertLess(len(text.splitlines()), 70)
+        self.assertLess(len(text), 7000)
+
+    def test_practices_cover_architecture_and_security(self):
+        text = briefs.PRACTICES_PATH.read_text()
+        for heading in ("### How to work", "### Architecture", "### Security"):
+            self.assertIn(heading, text)
+        for term in ("KISS", "DRY", "LSP"):
+            self.assertIn(term, text)
+        self.assertNotIn("Mobile", text)  # moved to templates/repo/AGENTS.mobile.md
+
+    def test_mobile_template_carries_the_mobile_section(self):
+        text = (briefs.TEMPLATES / "repo" / "AGENTS.mobile.md").read_text()
+        self.assertTrue(text.startswith("## Mobile"), text[:40])
+        for term in ("Keystore", "Keychain", "AndroidManifest.xml", "Info.plist",
+                     "usesCleartextTraffic", "WebView", "## Verified"):
+            self.assertIn(term, text)
+
+    def test_repo_starters_exist_short_and_cover_every_document(self):
+        repo = briefs.TEMPLATES / "repo"
+        for name, _ in briefs.REPO_DOCS:
+            text = (repo / name).read_text()
+            self.assertLess(len(text.splitlines()), 40, name)
+            self.assertTrue(text.strip(), name)
+        self.assertEqual((repo / "CLAUDE.md").read_text(), "@AGENTS.md\n")
+        self.assertRegex((repo / "REQUIREMENTS.md").read_text(), r"\bR1\b")
 
     def test_dollar_signs_survive(self):
         b = briefs.build_work_brief(make_task(statement="cost is $5 and $x"), make_repo(), make_cfg())
         self.assertIn("cost is $5 and $x", b)
+
+
+class RepoDocsTests(unittest.TestCase):
+    ALL = ("AGENTS.md", "CLAUDE.md", "ARCHITECTURE.md", "REQUIREMENTS.md", "VERIFY.md",
+           "DECISIONS.md", "PITFALLS.md")
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.wt = Path(self._tmp.name)
+
+    def docs(self, *names):
+        for n in names:
+            (self.wt / n).write_text(f"CONTENT-OF-{n}\n")
+
+    def line(self, brief, name):
+        [line] = [x for x in brief.splitlines() if f"`{name}`" in x and x.startswith("- ")]
+        return line
+
+    def work(self, cls="feature"):
+        return briefs.build_work_brief(make_task(cls=cls), make_repo(), make_cfg(), worktree=self.wt)
+
+    def review(self, cls="feature"):
+        return briefs.build_review_brief(make_task(cls=cls), "+d", "ok", make_cfg(), worktree=self.wt)
+
+    def test_lists_only_existing_files(self):
+        self.docs("AGENTS.md", "REQUIREMENTS.md", "DECISIONS.md")
+        (self.wt / "PITFALLS.md").mkdir()  # not a file
+        b = self.work()
+        self.assertIn("## Repo documents", b)
+        for name in ("AGENTS.md", "REQUIREMENTS.md", "DECISIONS.md"):
+            self.line(b, name)
+        for name in ("CLAUDE.md", "ARCHITECTURE.md", "VERIFY.md", "PITFALLS.md"):
+            self.assertNotIn(name, b)
+
+    def test_every_document_has_a_line_saying_when_to_read_it(self):
+        self.docs(*self.ALL)
+        b = self.work()
+        for name in self.ALL:
+            self.assertIn("read", self.line(b, name).lower(), name)
+
+    def test_marks_protected_files_read_only(self):
+        self.docs("AGENTS.md", "REQUIREMENTS.md", "DECISIONS.md")
+        b = self.work()
+        self.assertIn("read-only", self.line(b, "AGENTS.md").lower())
+        self.assertIn("read-only", self.line(b, "REQUIREMENTS.md").lower())
+        self.assertNotIn("read-only", self.line(b, "DECISIONS.md").lower())
+        cfg = dataclasses.replace(make_cfg(), protected_paths=("DECISIONS.md",))
+        b = briefs.build_work_brief(make_task(), make_repo(), cfg, worktree=self.wt)
+        self.assertNotIn("read-only", self.line(b, "AGENTS.md").lower())
+        self.assertIn("read-only", self.line(b, "DECISIONS.md").lower())
+
+    def test_exempt_class_sees_no_read_only_marks(self):
+        self.docs("AGENTS.md", "REQUIREMENTS.md")
+        self.assertIn("## Repo documents", self.work("docs"))
+        self.assertNotIn("read-only", self.work("docs").lower())
+
+    def test_omitted_when_no_document_exists(self):
+        for b in (self.work(), self.review(),
+                  briefs.build_work_brief(make_task(), make_repo(), make_cfg()),
+                  briefs.build_review_brief(make_task(), "+d", "ok", make_cfg())):
+            self.assertNotIn("Repo documents", b)
+
+    def test_brief_points_to_files_without_their_contents(self):
+        self.docs(*self.ALL)
+        for b in (self.work(), self.review()):
+            self.assertNotIn("CONTENT-OF-", b)
+
+    def test_section_sits_after_repo_notes(self):
+        self.docs("AGENTS.md")
+        b = self.work()
+        self.assertLess(b.index("Use tabs."), b.index("## Repo documents"))
+        self.assertLess(b.index("## Repo documents"), b.index("## Summary of earlier attempts"))
+
+    def test_review_brief_lists_documents_and_checks_requirements(self):
+        self.docs("AGENTS.md", "REQUIREMENTS.md", "ARCHITECTURE.md")
+        b = self.review()
+        self.assertIn("## Repo documents", b)
+        for name in ("AGENTS.md", "REQUIREMENTS.md", "ARCHITECTURE.md"):
+            self.line(b, name)
+        self.assertIn("request changes if it breaks a stated requirement or invariant", b)
+        self.assertLess(b.index("## Repo documents"), b.index("## Your answer"))
+
+    def test_review_instruction_names_only_existing_documents(self):
+        self.docs("REQUIREMENTS.md")
+        b = self.review()
+        self.assertIn("against REQUIREMENTS.md", b)
+        self.assertNotIn("ARCHITECTURE.md", b)
+        for f in self.wt.iterdir():
+            f.unlink()
+        self.docs("DECISIONS.md")
+        self.assertNotIn("stated requirement", self.review())
 
 
 class ReviewBriefTests(unittest.TestCase):

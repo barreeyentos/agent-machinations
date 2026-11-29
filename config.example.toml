@@ -7,6 +7,13 @@ env_allow = ["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL"]
 risky_classes = ["infra"]
 review_only_classes = ["docs", "research"]
 
+# Repo documents a worker may not change (fnmatch patterns against repo-relative paths).
+# An attempt that changes one fails, whether it edited, staged, committed, renamed or
+# deleted the file. An empty list turns the check off.
+protected_paths = ["AGENTS.md", "CLAUDE.md", "REQUIREMENTS.md", "VERIFY.md"]
+# Task classes allowed to change protected files.
+protected_exempt_classes = ["docs", "reflect"]
+
 max_attempts = 3
 max_review_retries = 2
 max_workers = 3

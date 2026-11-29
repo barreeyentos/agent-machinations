@@ -22,7 +22,7 @@ $practices
 
 $notes
 
-## Summary of earlier attempts
+$repo_docs## Summary of earlier attempts
 
 $summary
 $failure

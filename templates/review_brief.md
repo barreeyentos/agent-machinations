@@ -10,7 +10,7 @@ $statement
 
 $acceptance
 
-## Verify output
+$repo_docs## Verify output
 
 The verify command was run by the daemon. Its (tail) output:
 

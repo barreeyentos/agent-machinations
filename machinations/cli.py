@@ -3,6 +3,7 @@ import sys
 import time
 from pathlib import Path
 
+from .briefs import REPO_DOCS, TEMPLATES
 from .config import Config, ConfigError, default_config_path, load_config
 from .model import TRANSITIONS, InvalidTransition, State
 from .store import Store
@@ -161,6 +162,30 @@ def cmd_status(cfg, store, a):
         print(f"vendor {name}: {runs} runs in window, {cool}")
 
 
+def cmd_repo_init(cfg, store, a):
+    """Write the starter repo documents that do not exist yet. Never overwrites; runs no git."""
+    if a.name not in cfg.repos:
+        raise UserError(f"unknown repo {a.name!r}; known: {', '.join(sorted(cfg.repos)) or 'none'}")
+    root = cfg.repos[a.name].path
+    if not root.is_dir():
+        raise UserError(f"repo {a.name!r} path does not exist: {root}")
+    starters = TEMPLATES / "repo"
+    mobile = starters / "AGENTS.mobile.md"
+    for name, _ in REPO_DOCS:
+        text = (starters / name).read_text()
+        if name == "AGENTS.md" and a.mobile:
+            text += "\n" + mobile.read_text()
+        try:
+            with open(root / name, "x") as f:  # exclusive create: an existing file is kept
+                f.write(text)
+        except FileExistsError:
+            print(f"{name}: exists, skipped")
+            if name == "AGENTS.md" and a.mobile:
+                print(f"AGENTS.md left unchanged by --mobile; the mobile section is in {mobile}")
+            continue
+        print(f"{name}: written")
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="mach")
     sub = p.add_subparsers(dest="command", required=True)
@@ -191,6 +216,11 @@ def _parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_pause)
     sub.add_parser("resume").set_defaults(fn=cmd_resume)
     sub.add_parser("status").set_defaults(fn=cmd_status)
+    repo = sub.add_parser("repo").add_subparsers(dest="repo_command", required=True)
+    s = repo.add_parser("init")
+    s.add_argument("name")
+    s.add_argument("--mobile", action="store_true")
+    s.set_defaults(fn=cmd_repo_init)
     return p
 
 

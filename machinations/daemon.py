@@ -39,6 +39,8 @@ REASON_CAP_CHARS = 1000
 MAX_RATE_LIMIT_STREAK = 5    # consecutive rate-limited work runs before a task escalates
 MAX_PUBLISH_FAILURES = 5     # failed push/PR tries after an approval before it escalates
 PUBLISH_RETRY_INTERVAL_S = 60
+PROTECTED_HINT = ("Leave those files exactly as they are, and report any change they need "
+                  "under `## Unresolved` in HANDOFF.md.")
 
 
 class TaskError(Exception):
@@ -335,9 +337,9 @@ class Daemon:
 
     def _work_job(self, job: _Job, repo: RepoCfg, seq: int) -> None:
         task = job.task
-        brief = build_work_brief(task, repo, self.cfg)
         wt, branch = gitops.create_worktree(repo, task.id, seq, self.cfg.home)
         job.out.worktree, job.out.branch = wt, branch
+        brief = build_work_brief(task, repo, self.cfg, worktree=wt)
         job.out.run = self._run_agent(job, brief, cwd=wt, writable=list(repo.writable_caches),
                                       read_only=False, schema=None)
 
@@ -353,7 +355,7 @@ class Daemon:
         task = job.task
         wt = Path(task.worktree)
         d = gitops.diff(wt, self._base(task, repo))
-        brief = build_review_brief(task, d, self._verify_output(task), self.cfg)
+        brief = build_review_brief(task, d, self._verify_output(task), self.cfg, worktree=wt)
         job.out.run = self._run_agent(job, brief, cwd=wt, writable=[], read_only=True,
                                       schema=VERDICT_SCHEMA)
 
@@ -471,9 +473,18 @@ class Daemon:
             return
         repo = self._repo(task)
         wt = Path(task.worktree)
-        if not gitops.has_changes(wt, self._base(task, repo)):
+        base = self._base(task, repo)
+        if not gitops.has_changes(wt, base):
             self._finish_run(job, r, "no_changes")
             self._fail_attempt(task, "no changes produced", self._run_output(job, r))
+            return
+        # HANDOFF.md is the daemon's contract file and is never committed.
+        touched = self.cfg.protected(task.cls, [p for p in gitops.changed_files(wt, base)
+                                                if p != gitops.HANDOFF])
+        if touched:
+            self._finish_run(job, r, "protected_paths")
+            self._fail_attempt(task, f"attempt modified protected files: {', '.join(touched)}. "
+                               f"{PROTECTED_HINT}")
             return
         self._finish_run(job, r, "ok")
         gitops.commit_all(wt, f"mach task {task.id} attempt {task.attempts}: {task.title}")
