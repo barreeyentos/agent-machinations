@@ -54,6 +54,16 @@ def _ref_exists(cwd: Path, ref: str) -> bool:
     return _git(cwd, "rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False).returncode == 0
 
 
+def base_ref(repo: RepoCfg) -> str:
+    """The ref create_worktree branches from: origin/<default> when origin exists, else <default>."""
+    return f"origin/{repo.default_branch}" if _has_origin(Path(repo.path)) else repo.default_branch
+
+
+def merge_base(worktree: Path, ref: str) -> str:
+    """The commit the worktree's HEAD forked from `ref`; stable when `ref` moves on later."""
+    return _git(worktree, "merge-base", "HEAD", ref).stdout.strip()
+
+
 def create_worktree(repo: RepoCfg, task_id: int, attempt: int, home: Path) -> tuple[Path, str]:
     repo_path = Path(repo.path)
     if not repo_path.is_dir():
@@ -61,11 +71,9 @@ def create_worktree(repo: RepoCfg, task_id: int, attempt: int, home: Path) -> tu
     _git(repo_path, "rev-parse", "--git-dir")
     name = f"{task_id}-a{attempt}"
     branch = f"mach/{name}"
-    if _has_origin(repo_path):
+    base = base_ref(repo)
+    if base.startswith("origin/"):
         _git(repo_path, "fetch", "origin")
-        base = f"origin/{repo.default_branch}"
-    else:
-        base = repo.default_branch
     if not _ref_exists(repo_path, base):
         raise GitError(f"default branch {repo.default_branch!r} not found in {repo_path} (looked for {base})")
     wt = Path(home) / "worktrees" / repo.name / name

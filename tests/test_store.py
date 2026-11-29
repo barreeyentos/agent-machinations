@@ -102,6 +102,18 @@ class StoreTest(unittest.TestCase):
         row = self.store.ledger(task_id=t.id)[-1]
         self.assertEqual((row["run_id"], row["vendor"]), (rid, "codex"))
 
+    def test_runs_lists_only_that_task_in_order(self):
+        a = self.store.add_task(**ARGS)
+        b = self.store.add_task(**ARGS)
+        r1 = self.store.start_run(a.id, "work", 1, "codex", "m", "low")
+        self.store.start_run(b.id, "work", 1, "claude", "m", "low")
+        r3 = self.store.start_run(a.id, "review", 1, "claude", "m", "high")
+        self.store.finish_run(r1, exit_code=0, outcome="ok")
+        runs = self.store.runs(a.id)
+        self.assertEqual([(r.id, r.kind) for r in runs], [(r1, "work"), (r3, "review")])
+        self.assertEqual((runs[0].outcome, runs[1].outcome), ("ok", None))
+        self.assertEqual(self.store.runs(999), [])
+
     def test_runs_since_counts_only_that_vendor_in_window(self):
         now = [1000.0]
         store = Store(Path(self.tmp.name) / "clock.db", clock=lambda: now[0])

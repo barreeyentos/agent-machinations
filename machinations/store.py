@@ -232,6 +232,10 @@ class Store:
             self._log(db, now, "run", f"{row['kind']} run {outcome} (exit {exit_code})",
                       task_id=row["task_id"], run_id=run_id, vendor=row["vendor"])
 
+    def runs(self, task_id: int) -> list[Run]:
+        rows = self._read("SELECT * FROM runs WHERE task_id = ? ORDER BY id", (task_id,))
+        return [Run(**dict(r)) for r in rows]
+
     def open_runs(self) -> list[Run]:
         rows = self._read("SELECT * FROM runs WHERE ended IS NULL ORDER BY id")
         return [Run(**dict(r)) for r in rows]

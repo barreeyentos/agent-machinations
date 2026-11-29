@@ -73,6 +73,30 @@ class WorktreeTests(GitopsBase):
         with self.assertRaises(GitError):
             gitops.create_worktree(self.repo, 1, 1, self.home)
 
+    def test_base_ref_matches_what_create_worktree_uses(self):
+        self.assertEqual(gitops.base_ref(self.repo), "main")
+        self.add_origin()
+        self.assertEqual(gitops.base_ref(self.repo), "origin/main")
+
+    def test_merge_base_is_fork_point_even_after_base_moves(self):
+        bare = self.add_origin()
+        wt, _ = gitops.create_worktree(self.repo, 1, 1, self.home)
+        fork = git(wt, "rev-parse", "HEAD").strip()
+        (wt / "mine.txt").write_text("m\n")
+        gitops.commit_all(wt, "work")
+        other = self.root / "other"
+        subprocess.run(["git", "clone", "-q", str(bare), str(other)], check=True)
+        (other / "theirs.txt").write_text("t\n")
+        git(other, "add", ".")
+        git(other, "commit", "-q", "-m", "upstream")
+        git(other, "push", "-q", "origin", "main")
+        git(self.path, "fetch", "-q", "origin")
+        base = gitops.merge_base(wt, gitops.base_ref(self.repo))
+        self.assertEqual(base, fork)
+        d = gitops.diff(wt, base)
+        self.assertIn("mine.txt", d)
+        self.assertNotIn("theirs.txt", d)
+
     def test_remove(self):
         wt, _ = gitops.create_worktree(self.repo, 1, 1, self.home)
         gitops.remove_worktree(self.path, wt)

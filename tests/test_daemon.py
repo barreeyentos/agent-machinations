@@ -1,0 +1,490 @@
+import contextlib
+import dataclasses
+import io
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from machinations import daemon as daemon_mod
+from machinations.cli import KILL_FILE, PAUSE_FILE
+from machinations.config import RepoCfg, Rung
+from machinations.daemon import Daemon
+from machinations.model import State
+
+from tests.helpers import (FakeClock, calls, envs, git, make_env, message, rate_limited,
+                           script, verdict, work)
+
+
+class DaemonTestBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+        self.clock = FakeClock()
+        self.cfg, self.store, self.repo = make_env(self.tmp, clock=self.clock)
+        self.addCleanup(self.store.close)
+
+    def daemon(self, cfg=None) -> Daemon:
+        d = Daemon(cfg or self.cfg, self.store, clock=self.clock)
+        self.addCleanup(d.close)
+        return d
+
+    def script(self, vendor, *entries):
+        script(self.tmp, vendor, list(entries))
+
+    def add(self, cls="feature", verify="@test", repo="demo", **kw):
+        return self.store.add_task(repo=repo, cls=cls, title="T", statement="make result.txt good",
+                                   acceptance="result.txt says good", verify_cmd=verify, **kw).id
+
+    def settle(self, d, rounds=30):
+        """Tick until nothing is in flight and no task changed in the last round."""
+        prev = None
+        for _ in range(rounds):
+            d.drain(timeout=20)
+            snap = [(t.id, t.state, t.attempts, t.review_retries) for t in self.store.list()]
+            if d.in_flight == 0 and snap == prev:
+                return
+            prev = snap
+        self.fail("daemon did not settle")
+
+    def states(self, tid):
+        return [r["to_state"] for r in self.store.ledger(task_id=tid) if r["kind"] == "transition"]
+
+    def reasons(self, tid):
+        return [r["reason"] for r in self.store.ledger(task_id=tid) if r["kind"] == "transition"]
+
+    def runs(self, tid):
+        return [(r.kind, r.vendor, r.outcome) for r in self.store.runs(tid)]
+
+    def wait_for_call(self, vendor, n=1, timeout=5.0):
+        """Wait until the vendor's fake has recorded its n-th call (it is then past reading
+        its script and sleeping), and its run has a pid."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if len(calls(self.tmp, vendor)) >= n and any(r.pid for r in self.store.open_runs()):
+                return
+            time.sleep(0.02)
+        self.fail(f"{vendor} fake was not called {n} time(s)")
+
+    def touch(self, name):
+        (self.cfg.home / name).touch()
+
+
+class HappyPathTests(DaemonTestBase):
+    def test_happy_path_reaches_awaiting_human(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude", True, ["looks right"]))
+        tid = self.add()
+        d = self.daemon()
+        self.settle(d)
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.AWAITING_HUMAN)
+        self.assertEqual(self.states(tid),
+                         ["queued", "running", "verifying", "reviewing", "awaiting_human"])
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("review", "claude", "approve")])
+        self.assertEqual((t.author_vendor, t.attempts), ("codex", 1))
+        self.assertIsNone(t.pr_url)  # no origin
+        self.assertEqual(t.branch, f"mach/{tid}-a1")
+        wt = Path(t.worktree)
+        self.assertEqual(git(wt, "show", "HEAD:result.txt"), "good\n")
+        self.assertIn("### Attempt 1", t.summary)
+        self.assertIn("wrote result.txt", t.summary)
+        # The worker ran in the worktree, got the brief on stdin and the repo's caches as writable.
+        [call] = calls(self.tmp, "codex")
+        self.assertEqual(Path(call["cwd"]).resolve(), wt.resolve())
+        self.assertIn("make result.txt good", call["stdin"])
+        self.assertIn(str(self.tmp / "cache"), call["argv"])
+        # The reviewer saw the diff and the verify output, read-only.
+        [rcall] = calls(self.tmp, "claude")
+        self.assertIn("+good", rcall["stdin"])
+        self.assertIn("plan", rcall["argv"])
+        logs = self.cfg.home / "logs" / str(tid)
+        self.assertTrue(list(logs.glob("*.out")))
+        self.assertTrue(list(logs.glob("verify-*.log")))
+
+    def test_missing_handoff_is_tolerated(self):
+        self.script("codex", work(handoff=None))
+        self.script("claude", verdict("claude"))
+        tid = self.add()
+        self.settle(self.daemon())
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.AWAITING_HUMAN)
+        self.assertIn("(no handoff written)", t.summary)
+
+    def test_review_only_class_skips_verify(self):
+        self.script("agy", work({"notes.md": "doc\n"}))
+        self.script("claude", verdict("claude"))
+        tid = self.add(cls="docs", verify=None)
+        self.settle(self.daemon())
+        self.assertEqual(self.states(tid), ["queued", "running", "reviewing", "awaiting_human"])
+        [rcall] = calls(self.tmp, "claude")
+        self.assertIn("verify skipped", rcall["stdin"])
+
+    def test_merged_pr_marks_done_and_removes_worktree(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        tid = self.add()
+        d = self.daemon()
+        self.settle(d)
+        self.store.update(tid, pr_url="https://example.invalid/pr/1")
+        wt = Path(self.store.get(tid).worktree)
+        with mock.patch.object(daemon_mod.gitops, "pr_merged", side_effect=[False, True]) as m:
+            d.tick()
+            self.assertEqual(self.store.get(tid).state, State.AWAITING_HUMAN)
+            d.tick()
+            self.assertEqual(m.call_count, 1)  # at most once every 10 minutes
+            self.clock.advance(601)
+            d.tick()
+        self.assertEqual(self.store.get(tid).state, State.DONE)
+        self.assertFalse(wt.exists())
+
+
+class FailureTests(DaemonTestBase):
+    def test_verify_failure_retries_one_rung_up_with_failure_in_brief(self):
+        self.script("codex", work({"result.txt": "bad-marker-123\n"}), verdict("codex"))
+        self.script("claude", work())
+        tid = self.add()
+        self.settle(self.daemon())
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.AWAITING_HUMAN)
+        self.assertEqual((t.attempts, t.ladder_step, t.author_vendor), (2, 1, "claude"))
+        self.assertIn("verify failed", self.reasons(tid))
+        [ccall] = calls(self.tmp, "claude")
+        self.assertIn("## Last failure", ccall["stdin"])
+        self.assertIn("bad-marker-123", ccall["stdin"])
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("work", "claude", "ok"),
+                                          ("review", "codex", "approve")])
+        self.assertEqual(t.branch, f"mach/{tid}-a2")
+
+    def test_three_failures_escalate(self):
+        for v in ("codex", "claude", "agy"):
+            self.script(v, work())
+        tid = self.add(verify="echo nope; exit 1")
+        self.settle(self.daemon())
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.ESCALATED)
+        self.assertEqual(t.attempts, 3)
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("work", "claude", "ok"),
+                                          ("work", "agy", "ok")])
+        self.assertTrue(t.last_failure.startswith("verify failed"))
+        self.assertIn("nope", t.last_failure)
+
+    def test_changes_requested_counts_as_attempt(self):
+        self.script("codex", work(), verdict("codex"))
+        self.script("claude", verdict("claude", False, ["needs a regression test"]), work())
+        tid = self.add()
+        self.settle(self.daemon())
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.AWAITING_HUMAN)
+        self.assertEqual((t.attempts, t.ladder_step), (2, 1))
+        self.assertIn("reviewer requested changes", self.reasons(tid))
+        self.assertEqual(self.states(tid)[:6],
+                         ["queued", "running", "verifying", "reviewing", "queued", "running"])
+        second_work = calls(self.tmp, "claude")[1]
+        self.assertIn("needs a regression test", second_work["stdin"])
+
+    def test_rate_limit_sets_cooldown_and_is_not_an_attempt(self):
+        self.script("codex", rate_limited())
+        self.script("claude", work())
+        self.script("agy", verdict("agy"))
+        tid = self.add()
+        self.settle(self.daemon())
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.AWAITING_HUMAN)
+        self.assertEqual((t.attempts, t.ladder_step, t.author_vendor), (1, 0, "claude"))
+        self.assertEqual(self.store.cooldown_until("codex"), self.clock.now + 900)
+        self.assertEqual(self.runs(tid), [("work", "codex", "rate_limited"),
+                                          ("work", "claude", "ok"), ("review", "agy", "approve")])
+        self.assertEqual(self.states(tid)[:4], ["queued", "running", "queued", "running"])
+        first = self.store.runs(tid)[0]
+        self.assertEqual(first.attempt, 1)
+
+    def test_rate_limited_review_stays_reviewing(self):
+        self.script("codex", work())
+        self.script("claude", rate_limited())
+        self.script("agy", verdict("agy"))
+        tid = self.add()
+        self.settle(self.daemon())
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.AWAITING_HUMAN)
+        self.assertEqual((t.attempts, t.review_retries), (1, 0))
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("review", "claude", "rate_limited"),
+                                          ("review", "agy", "approve")])
+        self.assertGreater(self.store.cooldown_until("claude"), self.clock.now)
+
+    def test_reviewer_never_same_vendor_waits_then_escalates_after_limit(self):
+        cfg = dataclasses.replace(self.cfg, routing={**self.cfg.routing,
+                                                     "review": [Rung("codex", "c-rev", "high")]})
+        self.script("codex", work(), verdict("codex"))
+        tid = self.add()
+        d = self.daemon(cfg)
+        self.settle(d)
+        self.assertEqual(self.store.get(tid).state, State.REVIEWING)
+        self.clock.advance(3600)
+        d.tick()
+        self.assertEqual(self.store.get(tid).state, State.REVIEWING)
+        self.clock.advance(86401)
+        d.tick()
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.ESCALATED)
+        self.assertEqual(self.reasons(tid)[-1], "no reviewer available for 24h")
+        self.assertEqual(len(calls(self.tmp, "codex")), 1)  # never reviewed its own work
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok")])
+
+    def test_unparseable_verdict_retries_twice_then_escalates(self):
+        self.script("codex", work())
+        self.script("claude", message("claude", "looks good to me"))
+        tid = self.add()
+        self.settle(self.daemon())
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.ESCALATED)
+        self.assertEqual(self.reasons(tid)[-1], "reviewer output unparseable")
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok")]
+                         + [("review", "claude", "unparseable")] * 3)
+        self.assertEqual(t.attempts, 1)
+
+    def test_no_changes_is_a_failed_attempt(self):
+        self.script("codex", work({}))  # only HANDOFF.md
+        tid = self.add()
+        d = self.daemon()
+        d.tick()
+        self.touch(PAUSE_FILE)
+        d.drain()
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.QUEUED)
+        self.assertEqual((t.attempts, t.ladder_step), (1, 1))
+        self.assertTrue(t.last_failure.startswith("no changes produced"))
+        self.assertEqual(self.reasons(tid)[-1], "no changes produced")
+        self.assertEqual(self.runs(tid), [("work", "codex", "no_changes")])
+
+    def test_missing_vendor_binary_is_a_failed_attempt(self):
+        vendors = dict(self.cfg.vendors)
+        vendors["codex"] = dataclasses.replace(vendors["codex"], bin=str(self.tmp / "no-such-codex"))
+        d = self.daemon(dataclasses.replace(self.cfg, vendors=vendors))
+        tid = self.add()
+        d.tick()
+        self.touch(PAUSE_FILE)
+        d.drain()
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.QUEUED)
+        self.assertEqual((t.attempts, t.ladder_step), (1, 1))
+        self.assertIn("127", t.last_failure)
+        self.assertIn("no-such-codex", t.last_failure)
+        [run] = self.store.runs(tid)
+        self.assertEqual((run.exit_code, run.outcome), (127, "failed"))
+
+    def test_missing_repo_path_escalates_and_other_tasks_proceed(self):
+        gone = RepoCfg("gone", self.tmp / "nope", "main", {"test": "true"}, [], "")
+        cfg = dataclasses.replace(self.cfg, repos={**self.cfg.repos, "gone": gone})
+        # t1 takes codex in the first tick and fails before its process starts; t2 gets claude.
+        self.script("claude", work())
+        self.script("codex", verdict("codex"))
+        t1 = self.add(repo="gone")
+        t2 = self.add()
+        self.settle(self.daemon(cfg))
+        a, b = self.store.get(t1), self.store.get(t2)
+        self.assertEqual(a.state, State.ESCALATED)
+        self.assertIn("repo path does not exist", a.last_failure)
+        self.assertIn("repo path does not exist", self.reasons(t1)[-1])
+        self.assertEqual(b.state, State.AWAITING_HUMAN)
+
+    def test_exception_in_job_escalates_only_that_task(self):
+        real = daemon_mod.build_work_brief
+
+        def brief(task, repo, cfg):
+            if task.title == "boom":
+                raise RuntimeError("brief exploded")
+            return real(task, repo, cfg)
+
+        self.script("claude", work())
+        self.script("codex", verdict("codex"))
+        t1 = self.store.add_task(repo="demo", cls="feature", title="boom", statement="s",
+                                 acceptance="", verify_cmd="@test").id
+        t2 = self.add()
+        with mock.patch.object(daemon_mod, "build_work_brief", side_effect=brief):
+            self.settle(self.daemon())
+        self.assertEqual(self.store.get(t1).state, State.ESCALATED)
+        self.assertIn("RuntimeError: brief exploded", self.store.get(t1).last_failure)
+        self.assertEqual(self.store.get(t2).state, State.AWAITING_HUMAN)
+
+    def test_summary_over_cap_is_compressed_or_truncated(self):
+        cfg = dataclasses.replace(self.cfg, summary_cap_chars=300)
+        long_handoff = "## Changed\n" + "x" * 1000 + "\n## Verified\nTAIL-MARK\n## Unresolved\nnone\n"
+        self.script("codex", work(handoff=long_handoff), work(handoff=long_handoff))
+        self.script("claude", verdict("claude"), verdict("claude"))
+        self.script("agy", message("agy", "### Attempt 1\nSHORT SUMMARY"))
+        d = self.daemon(cfg)
+        with self.subTest("compressed"):
+            tid = self.add()
+            self.settle(d)
+            t = self.store.get(tid)
+            self.assertEqual(t.state, State.AWAITING_HUMAN)
+            self.assertEqual(t.summary, "### Attempt 1\nSHORT SUMMARY")
+            self.assertIn(("compress", "agy", "ok"), self.runs(tid))
+            self.assertIn("x" * 100, calls(self.tmp, "agy")[0]["argv"][-1])
+        with self.subTest("truncated when no compressor is available"):
+            self.store.set_cooldown("agy", self.clock.now + 10_000, "test")
+            tid = self.add()
+            self.settle(d)
+            t = self.store.get(tid)
+            self.assertEqual(t.state, State.AWAITING_HUMAN)
+            self.assertLessEqual(len(t.summary), 300 + 40)
+            self.assertTrue(t.summary.startswith("[..."))
+            self.assertIn("TAIL-MARK", t.summary)
+            self.assertNotIn("compress", [k for k, _, _ in self.runs(tid)])
+
+
+class ControlTests(DaemonTestBase):
+    def test_awaiting_approval_is_not_dispatched(self):
+        tid = self.add(needs_approval=True)
+        d = self.daemon()
+        d.tick()
+        d.drain()
+        self.assertEqual(self.store.get(tid).state, State.AWAITING_APPROVAL)
+        self.assertEqual(self.store.runs(tid), [])
+        self.assertEqual(calls(self.tmp, "codex"), [])
+
+    def test_pause_file_stops_dispatch(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        tid = self.add()
+        d = self.daemon()
+        self.touch(PAUSE_FILE)
+        d.tick()
+        d.drain()
+        self.assertEqual(self.store.get(tid).state, State.QUEUED)
+        self.assertEqual(self.store.runs(tid), [])
+        (self.cfg.home / PAUSE_FILE).unlink()
+        self.settle(d)
+        self.assertEqual(self.store.get(tid).state, State.AWAITING_HUMAN)
+
+    def test_kill_file_terminates_running_worker(self):
+        self.script("codex", work(sleep=30))
+        tid = self.add()
+        d = self.daemon()
+        d.tick()
+        self.wait_for_call("codex")
+        self.touch(PAUSE_FILE)
+        self.touch(KILL_FILE)
+        start = time.monotonic()
+        d.tick()
+        d.drain(timeout=10)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(d.in_flight, 0)
+        self.assertFalse((self.cfg.home / KILL_FILE).exists())
+        [run] = self.store.runs(tid)
+        self.assertEqual(run.outcome, "killed")
+        self.assertLess(run.exit_code, 0)
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.QUEUED)  # PAUSE keeps it from being redispatched
+        self.assertEqual((t.attempts, t.ladder_step), (0, 0))  # a human kill is not an attempt
+
+    def test_cancel_while_running_kills_child_and_discards_result(self):
+        self.script("codex", work(sleep=30))
+        tid = self.add()
+        d = self.daemon()
+        d.tick()
+        self.wait_for_call("codex")
+        self.store.transition(tid, State.CANCELLED, reason="cancel by human")
+        start = time.monotonic()
+        d.tick()
+        d.drain(timeout=10)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(d.in_flight, 0)
+        self.assertEqual(self.store.get(tid).state, State.CANCELLED)
+        self.assertEqual(self.runs(tid), [("work", "codex", "discarded")])
+        self.assertEqual(self.states(tid), ["queued", "running", "cancelled"])
+
+    def test_restart_mid_run_requeues_and_marks_run_orphaned(self):
+        self.script("codex", work(sleep=30), work())
+        self.script("claude", verdict("claude"))
+        tid = self.add()
+        d1 = self.daemon()
+        d1.tick()
+        self.wait_for_call("codex")
+        d2 = self.daemon()
+        d2.recover()
+        [run] = self.store.runs(tid)
+        self.assertEqual(run.outcome, "orphaned")
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.QUEUED)
+        self.assertEqual(t.last_failure, "daemon restarted mid-run")
+        self.assertEqual(t.attempts, 1)
+        d1.close()  # the old process is gone; its result is never reaped
+        self.settle(d2)
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.AWAITING_HUMAN)
+        self.assertEqual((t.attempts, t.branch), (2, f"mach/{tid}-a2"))
+        self.assertEqual(self.runs(tid), [("work", "codex", "orphaned"), ("work", "codex", "ok"),
+                                          ("review", "claude", "approve")])
+
+    def test_restart_mid_review_keeps_reviewing_and_reviews_again(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude", sleep=30), verdict("claude"))
+        tid = self.add()
+        d1 = self.daemon()
+        for _ in range(5):
+            d1.tick()
+            if self.store.get(tid).state == State.REVIEWING and d1.in_flight:
+                break
+            d1.drain()
+        self.wait_for_call("claude")
+        d2 = self.daemon()
+        d2.recover()
+        self.assertEqual(self.store.get(tid).state, State.REVIEWING)
+        d1.close()
+        self.settle(d2)
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.AWAITING_HUMAN)
+        self.assertEqual((t.attempts, t.review_retries), (1, 0))
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("review", "claude", "orphaned"),
+                                          ("review", "claude", "approve")])
+
+    def test_second_daemon_refuses_lock(self):
+        tid = self.add()
+        self.store.transition(tid, State.RUNNING, reason="test", attempts=1)
+        d1 = self.daemon()
+        self.assertTrue(d1.acquire_lock())
+        d2 = self.daemon()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = d2.run_forever()
+        self.assertEqual(code, 1)
+        self.assertIn("machd is already running", err.getvalue())
+        self.assertEqual(self.store.get(tid).state, State.RUNNING)  # no recovery ran
+
+    def test_worker_env_has_no_unlisted_variables(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        env_file = self.tmp / "verify-env.txt"
+        secrets = {"MACH_TEST_SECRET": "s3cret", "ANTHROPIC_API_KEY": "k", "GH_TOKEN": "t"}
+        real_run = daemon_mod.adapters.run
+        with mock.patch.dict(os.environ, secrets), \
+                mock.patch.object(daemon_mod.adapters, "run", wraps=real_run) as spy:
+            tid = self.add(verify=f"env > {env_file}; grep -q good result.txt")
+            self.settle(self.daemon())
+        self.assertEqual(self.store.get(tid).state, State.AWAITING_HUMAN)
+        allowed = set(self.cfg.env_allow)
+        self.assertEqual(spy.call_count, 2)
+        for c in spy.call_args_list:
+            env = c.args[2]
+            self.assertEqual(set(env), allowed & set(os.environ))
+        # What the child saw. macOS CoreFoundation sets __CF_USER_TEXT_ENCODING inside the
+        # interpreter process itself; nothing else may appear.
+        for vendor in ("codex", "claude"):
+            [env] = envs(self.tmp, vendor)
+            self.assertFalse(set(env) & set(secrets), vendor)
+            self.assertLessEqual(set(env) - allowed, {"__CF_USER_TEXT_ENCODING"}, vendor)
+            self.assertIn("PATH", env)
+        verify_keys = {line.split("=", 1)[0] for line in env_file.read_text().splitlines()
+                       if "=" in line}
+        self.assertFalse(verify_keys & set(secrets))
+        self.assertLessEqual(verify_keys - allowed,
+                             {"PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"})
+
+
+if __name__ == "__main__":
+    unittest.main()

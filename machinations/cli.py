@@ -86,9 +86,9 @@ def cmd_show(cfg, store, a):
     for k, v in vars(t).items():
         print(f"{k}: {v}")
     print("runs:")
-    for r in store._read("SELECT * FROM runs WHERE task_id = ? ORDER BY id", (a.id,)):
-        print(f"  #{r['id']} {r['kind']} attempt={r['attempt']} {r['vendor']}/{r['model']}/{r['effort']}"
-              f" exit={r['exit_code']} outcome={r['outcome']}")
+    for r in store.runs(a.id):
+        print(f"  #{r.id} {r.kind} attempt={r.attempt} {r.vendor}/{r.model}/{r.effort}"
+              f" exit={r.exit_code} outcome={r.outcome}")
     print("ledger:")
     for e in store.ledger(task_id=a.id):
         ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["ts"]))

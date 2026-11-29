@@ -1,0 +1,6 @@
+#!/opt/homebrew/bin/python3
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from machinations.daemon import main
+sys.exit(main())

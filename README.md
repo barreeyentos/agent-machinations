@@ -1,0 +1,70 @@
+# machinations
+
+A background daemon (`machd`) and a CLI (`mach`) that hand scoped coding tasks to `claude`, `codex` and `agy` in headless mode. Each result is checked by a verify command and reviewed by a different vendor, then stops at a pull request for you. Nothing merges on its own. Python 3.14, standard library only, macOS with launchd.
+
+## Install
+
+1. Run `sh launchd/install.sh`. It creates `~/.machinations/` and copies `config.example.toml` to `~/.machinations/config.toml` if that file does not exist, renders the launchd templates into `~/Library/LaunchAgents/`, and loads three jobs: `machd` (always on), `digest` (daily 08:00), `reflect` (Mondays 09:00). Logs go to `~/.machinations/logs/`.
+2. Edit `~/.machinations/config.toml`: vendor caps, repos, routing.
+3. `sh launchd/uninstall.sh` unloads the jobs and removes the plists. It leaves `~/.machinations/` in place.
+
+Put `bin/mach` on your PATH, or call it by full path.
+
+## Register a repo
+
+Add a section to the config. The verify names are what tasks refer to as `@name`.
+
+    [repos.myapp]
+    path = "~/Development/myapp"
+    default_branch = "main"
+    writable_caches = ["~/.npm"]
+
+    [repos.myapp.verify]
+    test = "npm test"
+
+## Add a task
+
+    mach add --repo myapp --class feature --title "Add rate limiting" \
+        --statement "..." --accept "..." --verify @test
+
+`--file brief.md` reads the statement from a file. `--vendor codex` pins a vendor. `--verify` is required except for review-only classes (`docs`, `research` in the example config). Classes in `risky_classes` wait for `mach approve ID`. Other commands: `mach list [--state S] [--all]`, `mach show ID`, `mach status`.
+
+## What happens to a task
+
+1. `queued`: the router picks a vendor and model from the class's routing ladder, within the vendor's caps.
+2. `running`: the worker edits files in a git worktree on its own branch.
+3. `verifying`: your verify command runs in the worktree.
+4. `reviewing`: a different vendor reads the diff and returns approve or changes.
+5. `awaiting_human`: the daemon has pushed the branch and opened a PR (or recorded the branch if there is no PR). You merge it. When `gh` sees the merge, the task becomes `done`.
+
+A failed verify or a "changes" verdict counts as an attempt and moves the task one rung up the ladder. After 3 attempts it becomes `escalated`. Rate limits are not attempts; the vendor goes on cooldown. After fixing the cause, `mach retry ID` requeues an escalated task, or an `awaiting_human` one with `--rebase`. `mach cancel ID` and `mach done ID` close tasks by hand.
+
+## The digest
+
+Every morning `machinations.digest` writes `~/.machinations/digests/YYYY-MM-DD.md` and shows a macOS notification. It lists what finished in the last day, what waits on you (PRs, branches, approvals), what escalated and why, and each vendor's runs against its cap. Run it by hand with `python3 -m machinations.digest` from the repo root.
+
+On Mondays `machinations.reflect` builds a failure report from the ledger with SQL, then queues one task on the `self` repo asking a model to propose changes to routing, templates or verify config. The result is a PR; nothing changes until you merge it. It adds no task when there were no failures or no `self` repo is registered.
+
+## Pause and kill
+
+- `mach pause`: stop starting new work; running jobs finish.
+- `mach pause --kill`: also terminate running workers.
+- `mach resume`: remove the pause and kill files and wake the daemon.
+
+## Safety model
+
+- Workers run only in worktrees on task branches, inside each CLI's sandbox or restricted-permission mode. No skip-all-permissions flags are used anywhere.
+- Writes are limited to the worktree and the caches listed for the repo. Network is allowed.
+- Every subprocess is started from an argv list with a scrubbed environment (`env_allow` in the config). The only shell string is your own verify command.
+- The daemon, not the agent, pushes and opens PRs. Nothing runs `git merge`, `git rebase`, or pushes to a default branch.
+- Agent sessions are never resumed; every run starts fresh.
+- Per-vendor caps and a reserve fraction keep the daemon from using up subscriptions you also use by hand.
+- Risky classes need `mach approve` before they run. That approves running, not the result; the PR merge approves the result.
+- A task is done only after the verify command passes and you merge the PR.
+- Details on each vendor's flags: `docs/adapters.md`.
+
+## Running the tests
+
+    python3 -m unittest discover -s tests -v
+
+Tests use fake CLI executables and a temporary home. They never call a real agent or the network.

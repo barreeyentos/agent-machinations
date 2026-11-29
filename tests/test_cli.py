@@ -150,10 +150,14 @@ class CliTest(unittest.TestCase):
 
     def test_show(self):
         tid = self.add()
+        s = self.store()
+        rid = s.start_run(tid, "work", 1, "codex", "m", "low")
+        s.finish_run(rid, exit_code=0, outcome="ok")
         code, out, _ = self.run_cli("show", str(tid))
         self.assertEqual(code, 0)
         self.assertIn("state: queued", out)
         self.assertIn("added", out)
+        self.assertIn(f"#{rid} work attempt=1 codex/m/low exit=0 outcome=ok", out)
 
     def test_pause_kill_resume(self):
         self.assertEqual(self.run_cli("pause", "--kill")[0], 0)
