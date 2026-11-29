@@ -1,0 +1,136 @@
+import os
+import subprocess
+from pathlib import Path
+
+from machinations.config import RepoCfg
+
+AUTHOR_NAME = "machinations"
+AUTHOR_EMAIL = "machinations@localhost"
+HANDOFF = "HANDOFF.md"
+_EXCLUDE_HANDOFF = [f":(exclude){HANDOFF}"]
+_FALLBACK_DEFAULTS = ("main", "master")
+
+
+class GitError(Exception):
+    pass
+
+
+def _env() -> dict[str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
+        "HOME": os.environ.get("HOME", str(Path.home())),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/usr/bin/true",
+        "LC_ALL": "C",
+    }
+    for k in ("TMPDIR", "SSH_AUTH_SOCK"):
+        if k in os.environ:
+            env[k] = os.environ[k]
+    return env
+
+
+def _run(argv: list[str], cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
+    if not Path(cwd).is_dir():
+        raise GitError(f"directory does not exist: {cwd}")
+    try:
+        p = subprocess.run(argv, cwd=cwd, env=_env(), capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL)
+    except OSError as e:
+        raise GitError(f"cannot run {argv[0]}: {e}") from e
+    if check and p.returncode != 0:
+        raise GitError((p.stderr or p.stdout).strip() or f"{' '.join(argv[:3])} failed ({p.returncode})")
+    return p
+
+
+def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return _run(["git", *args], cwd, check)
+
+
+def _has_origin(cwd: Path) -> bool:
+    return "origin" in _git(cwd, "remote").stdout.split()
+
+
+def _ref_exists(cwd: Path, ref: str) -> bool:
+    return _git(cwd, "rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False).returncode == 0
+
+
+def create_worktree(repo: RepoCfg, task_id: int, attempt: int, home: Path) -> tuple[Path, str]:
+    repo_path = Path(repo.path)
+    if not repo_path.is_dir():
+        raise GitError(f"repo path does not exist: {repo_path}")
+    _git(repo_path, "rev-parse", "--git-dir")
+    name = f"{task_id}-a{attempt}"
+    branch = f"mach/{name}"
+    if _has_origin(repo_path):
+        _git(repo_path, "fetch", "origin")
+        base = f"origin/{repo.default_branch}"
+    else:
+        base = repo.default_branch
+    if not _ref_exists(repo_path, base):
+        raise GitError(f"default branch {repo.default_branch!r} not found in {repo_path} (looked for {base})")
+    wt = Path(home) / "worktrees" / repo.name / name
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    _git(repo_path, "worktree", "add", "--no-track", "-b", branch, str(wt), base)
+    return wt, branch
+
+
+def has_changes(worktree: Path, base: str) -> bool:
+    status = _git(worktree, "status", "--porcelain", "--untracked-files=all", "--", ".", *_EXCLUDE_HANDOFF)
+    if status.stdout.strip():
+        return True
+    return int(_git(worktree, "rev-list", "--count", f"{base}..HEAD").stdout.strip() or 0) > 0
+
+
+def diff(worktree: Path, base: str) -> str:
+    # Intent-to-add makes untracked files appear in the diff without staging content.
+    _git(worktree, "add", "-A", "-N", "--", ".", *_EXCLUDE_HANDOFF)
+    return _git(worktree, "diff", base, "--", ".", *_EXCLUDE_HANDOFF).stdout
+
+
+def commit_all(worktree: Path, message: str) -> None:
+    _git(worktree, "add", "-A", "--", ".", *_EXCLUDE_HANDOFF)
+    if _git(worktree, "diff", "--cached", "--quiet", check=False).returncode == 0:
+        return
+    _git(worktree, "-c", f"user.name={AUTHOR_NAME}", "-c", f"user.email={AUTHOR_EMAIL}",
+         "-c", "commit.gpgsign=false", "commit", "-q", "-m", message)
+
+
+def _default_branches(worktree: Path) -> set[str]:
+    names = set(_FALLBACK_DEFAULTS)
+    p = _git(worktree, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", check=False)
+    if p.returncode == 0 and p.stdout.strip().startswith("origin/"):
+        names.add(p.stdout.strip().removeprefix("origin/"))
+    p = _git(worktree, "ls-remote", "--symref", "origin", "HEAD", check=False)
+    for line in p.stdout.splitlines():
+        if line.startswith("ref: refs/heads/"):
+            names.add(line.split()[1].removeprefix("refs/heads/"))
+    return names
+
+
+def _gh_pr_create(worktree: Path, branch: str, title: str, body: str) -> str:
+    p = _run(["gh", "pr", "create", "--head", branch, "--title", title, "--body", body], worktree)
+    lines = p.stdout.strip().splitlines()
+    if not lines:
+        raise GitError("gh pr create printed no URL")
+    return lines[-1].strip()
+
+
+def push_and_pr(worktree: Path, branch: str, title: str, body: str) -> str | None:
+    if not _has_origin(worktree):
+        return None
+    if branch in _default_branches(worktree):
+        raise GitError(f"refusing to push default branch {branch!r}")
+    _git(worktree, "push", "origin", f"refs/heads/{branch}:refs/heads/{branch}")
+    return _gh_pr_create(worktree, branch, title, body)
+
+
+def pr_merged(repo_path: Path, pr_url: str) -> bool:
+    p = _run(["gh", "pr", "view", pr_url, "--json", "state", "--jq", ".state"], repo_path)
+    return p.stdout.strip() == "MERGED"
+
+
+def remove_worktree(repo_path: Path, worktree: Path) -> None:
+    if Path(worktree).exists():
+        _git(repo_path, "worktree", "remove", "--force", str(worktree))
+    else:
+        _git(repo_path, "worktree", "prune")

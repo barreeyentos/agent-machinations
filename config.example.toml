@@ -51,16 +51,16 @@ notes = "The control plane itself. Python 3.14, standard library only."
 test = "python3 -m unittest discover -s tests"
 
 # Routing: task class -> ladder of rungs, cheapest first. A failed attempt moves one rung up.
-# 'review' and 'compress' are required. Model names are placeholders until the adapters
-# are confirmed against each CLI's --help.
+# 'review' and 'compress' are required. Model names were confirmed from each CLI's model list
+# (see docs/adapters.md); agy ids already carry their effort level.
 [routing]
 feature = [
-  { vendor = "codex", model = "gpt-5-codex", effort = "medium" },
+  { vendor = "codex", model = "gpt-6-luna", effort = "medium" },
   { vendor = "claude", model = "sonnet", effort = "medium" },
   { vendor = "claude", model = "opus", effort = "high" },
 ]
 bugfix = [
-  { vendor = "codex", model = "gpt-5-codex", effort = "medium" },
+  { vendor = "codex", model = "gpt-6-luna", effort = "medium" },
   { vendor = "claude", model = "sonnet", effort = "medium" },
   { vendor = "claude", model = "opus", effort = "high" },
 ]
@@ -69,22 +69,22 @@ infra = [
   { vendor = "claude", model = "opus", effort = "high" },
 ]
 docs = [
-  { vendor = "agy", model = "gemini-flash", effort = "low" },
+  { vendor = "agy", model = "gemini-3.8-flash-low", effort = "low" },
   { vendor = "claude", model = "sonnet", effort = "low" },
 ]
 research = [
-  { vendor = "agy", model = "gemini-pro", effort = "medium" },
+  { vendor = "agy", model = "gemini-3.8-flash-medium", effort = "medium" },
   { vendor = "claude", model = "sonnet", effort = "medium" },
 ]
 reflect = [
   { vendor = "claude", model = "opus", effort = "high" },
 ]
 review = [
-  { vendor = "codex", model = "gpt-5-codex", effort = "high" },
+  { vendor = "codex", model = "gpt-6.1-sol", effort = "high" },
   { vendor = "claude", model = "opus", effort = "high" },
-  { vendor = "agy", model = "gemini-pro", effort = "high" },
+  { vendor = "agy", model = "gemini-4-hydrogen-high", effort = "high" },
 ]
 compress = [
   { vendor = "claude", model = "haiku", effort = "low" },
-  { vendor = "agy", model = "gemini-flash", effort = "low" },
+  { vendor = "agy", model = "gemini-3.8-flash-low", effort = "low" },
 ]

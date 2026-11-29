@@ -489,3 +489,13 @@ Rules:
 - Ledger rows are dicts with keys `id, ts, kind, task_id, run_id, vendor, from_state, to_state, reason`; `kind` is `transition`, `run` or `cooldown`.
 - `InvalidTransition` message: `task N: <from> -> <to> not allowed`. A missing task raises `KeyError`.
 - Config TOML: `[vendors.<name>]` (`bin`, `max_concurrent`, `max_runs_per_window`, `window_seconds`, `reserve_fraction`), `[repos.<name>]` (`path`, `default_branch`, `writable_caches`, `notes`) with `[repos.<name>.verify]`, and `[routing]` with `<class> = [{ vendor, model, effort }, ...]`. See `config.example.toml` and `machinations/config.py`.
+
+## Addendum after wave 2 (binding for Tasks 6 to 8)
+
+- Router: `pick_worker` raises `KeyError` for an unknown class; a pinned vendor that is unavailable yields `None` (no fallback). The caller owns the `running` counter.
+- Adapters: `run()` decides stdin versus argv from the adapter's `prompt_on_stdin`; `CodexAdapter.prepare(spec)` is called by `run()`. `RunResult.exit_code` is negative when the child was killed by a signal. Rate-limit detection only fires on a failed exit. `tests/fakes/fake_agent.py` appends each call's argv, stdin and cwd to `<script>.calls`.
+- Briefs: `resolve_verify` raises `KeyError` for an unknown `@name` (escalate). `read_handoff` caps at 8000 chars. `parse_verdict` accepts vendor envelopes.
+- Verifier: `run_verify` never raises; a command that cannot start returns `passed=False`.
+- Gitops: `pr_merged` raises `GitError` when `gh` fails (treat as "not merged yet", log, try again later). `has_changes`/`diff` take any ref as `base` and ignore `HANDOFF.md`. `remove_worktree` is safe to call twice. `gh` authenticates from `HOME`; `GH_TOKEN` is not passed.
+- CLI: control files `PAUSE`, `KILL` and `wake` live in `cfg.home`. `mach add` stores `@name` unresolved. `cmd_show` reads runs through the private `store._read`; Task 6 adds a public `Store.runs(task_id: int) -> list[Run]` and switches `cmd_show` to it.
+- Known gap for Task 8: the claude work argv allows only read-style Bash commands, so a claude worker cannot run tests itself. The daemon's verify step still gates the result.
