@@ -16,7 +16,7 @@ Put `bin/mach` on your PATH, or call it by full path.
 Add a section to the config. The verify names are what tasks refer to as `@name`.
 
     [repos.myapp]
-    path = "~/Development/myapp"
+    path = "~/path/to/myapp"
     default_branch = "main"
     writable_caches = ["~/.npm"]
 

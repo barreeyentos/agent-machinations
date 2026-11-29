@@ -42,7 +42,7 @@ reserve_fraction = 0.3
 
 # Repos. verify names are referenced from tasks as "@name".
 [repos.self]
-path = "~/Development/agent-machinations"
+path = "~/path/to/agent-machinations"
 default_branch = "main"
 writable_caches = []
 notes = "The control plane itself. Python 3.14, standard library only."
