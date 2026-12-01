@@ -81,6 +81,19 @@ Skills that take an idea to a spec and a spec to a task file are in `skills/`; s
 
 A failed verify, a change to a protected file or a "changes" verdict counts as an attempt and moves the task one rung up the ladder. After 3 attempts it becomes `escalated`. Rate limits are not attempts; the vendor goes on cooldown, and a task rate limited 5 times in a row escalates. After fixing the cause, `mach retry ID` requeues an escalated task, or an `awaiting_human` one with `--rebase`. `mach cancel ID` and `mach done ID` close tasks by hand.
 
+## Code cleanup before a pull request
+
+The work brief includes the rules in `skills/deslop/SKILL.md`, vendored from Cursor's cursor-team-kit, under `## Code cleanup`. Before writing `HANDOFF.md`, the worker checks the code it added or changed for needless comments, abnormal defensive checks, casts that bypass types and deep nesting, fixes what it finds without changing behaviour, and runs the verify command again. This happens before verify and review, so the daemon checks the cleaned code. It costs no extra model run. Set `deslop_code = false` in the config to turn it off.
+
+## Writing cleanup before a pull request
+
+Two steps apply the writing rules in `skills/unslop/SKILL.md`, vendored from pstack, to prose. They never edit code.
+
+- The work brief includes the rules under `## Writing rules`. Before writing `HANDOFF.md`, the worker applies them to the documentation, comments, docstrings and user-facing text it added or changed in the task, and leaves other prose alone. This step adds no model run. Set `unslop_prose = false` to leave the rules out of the brief.
+- After a review approves and before the push, one cheap read-only run edits the PR title and description to the same rules. It uses the `polish` route in `[routing]`, or the `compress` ladder when there is no `polish` route. The daemon keeps the edited text only if the title is one line of at most 100 characters, the description is 50% to 150% of the draft's length, and every link and code span in the draft is still there. Set `polish_pr_text = false` to skip this run. The daemon also skips it when the repo has no `origin` remote, because then there is no PR.
+
+If the polish run cannot start, is rate limited, times out, fails, or returns text that fails those checks, the PR uses the unedited title and description. The run never counts as an attempt and never changes the review's verdict. `mach show` lists it as a `polish` run.
+
 ## The digest
 
 Every morning `machinations.digest` writes `~/.machinations/digests/YYYY-MM-DD.md` and shows a macOS notification. It lists what finished in the last day, what waits on you (PRs, branches, approvals), what escalated and why, and each vendor's runs against its cap. Run it by hand with `python3 -m machinations.digest` from the repo root.

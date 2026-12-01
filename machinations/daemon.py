@@ -1,6 +1,6 @@
 """machd: the scheduling loop.
 
-Each task phase (work, verify, review, compress) runs as a blocking job in a thread pool.
+Each task phase (work, verify, review, compress, polish) runs as a blocking job in a thread pool.
 Job threads only run subprocesses and git reads; every task state transition happens on the
 main thread, in tick(), when the finished job is reaped. One job per task at a time."""
 import fcntl
@@ -18,9 +18,9 @@ from pathlib import Path
 
 from . import adapters, gitops, router
 from .adapters import RunResult, RunSpec
-from .briefs import (VERDICT_SCHEMA, build_compress_brief, build_review_brief,
-                     build_work_brief, fold_summary, parse_verdict, read_handoff,
-                     resolve_verify, truncate_tail)
+from .briefs import (POLISH_SCHEMA, VERDICT_SCHEMA, build_compress_brief, build_polish_brief,
+                     build_review_brief, build_work_brief, fold_summary, parse_polish,
+                     parse_verdict, polish_problem, read_handoff, resolve_verify, truncate_tail)
 from .cli import KILL_FILE, PAUSE_FILE, WAKE_FILE
 from .config import Config, ConfigError, RepoCfg, Rung, default_config_path, load_config
 from .gitops import GitError
@@ -61,7 +61,7 @@ class _Out:
 @dataclass(eq=False)
 class _Job:
     task: Task            # snapshot taken when the job was submitted
-    kind: str             # 'work' | 'verify' | 'review' | 'compress'
+    kind: str             # 'work' | 'verify' | 'review' | 'compress' | 'polish'
     expect: State         # the task's state while this job is valid
     rung: Rung | None = None
     run_id: int | None = None
@@ -106,9 +106,10 @@ class Daemon:
                                         thread_name_prefix="machd-job")
         self._jobs: dict[int, _Job] = {}
         self._merge_checked: dict[int, float] = {}
-        # Approved but not yet pushed: task id -> (reviewer, reasons), and failed tries so far
-        # with the time of the last. In memory: after a restart the task is reviewed again.
-        self._approved: dict[int, tuple[Rung, list[str]]] = {}
+        # Approved but not yet pushed: task id -> (reviewer, PR title, PR body), and failed
+        # tries so far with the time of the last. The title and body are the draft until a
+        # polish run replaces them. In memory: after a restart the task is reviewed again.
+        self._approved: dict[int, tuple[Rung, str, str]] = {}
         self._publish_failures: dict[int, tuple[int, float]] = {}
         self._wakeup = threading.Event()
         self._stop = False
@@ -364,6 +365,11 @@ class Daemon:
         job.out.run = self._run_agent(job, brief, cwd=self._log_dir(job.task.id), writable=[],
                                       read_only=True, schema=None)
 
+    def _polish_job(self, job: _Job, title: str, body: str) -> None:
+        job.out.run = self._run_agent(job, build_polish_brief(title, body),
+                                      cwd=Path(job.task.worktree), writable=[], read_only=True,
+                                      schema=POLISH_SCHEMA)
+
     def _verify_output(self, task: Task) -> str:
         if task.cls in self.cfg.review_only_classes:
             return "(verify skipped: review-only class)"
@@ -432,7 +438,7 @@ class Daemon:
             self._finish_run(job, out.run, "discarded")
             log.info("task %s: %s result discarded, task is %s", task.id, job.kind, task.state)
             return
-        if out.error and job.kind != "compress":
+        if out.error and job.kind not in ("compress", "polish"):
             self._finish_run(job, out.run, "error")
             self._escalate(task.id, out.error)
             return
@@ -619,7 +625,7 @@ class Daemon:
         try:
             if r.exit_code != 0 or r.timed_out:
                 raise ValueError(f"reviewer exited with code {r.exit_code}")
-            approved, reasons = self._parse_verdict(job, r)
+            approved, reasons = self._parse_output(job, r, parse_verdict)
         except ValueError as e:
             self._finish_run(job, r, "unparseable" if r.exit_code == 0 and not r.timed_out
                              else "failed")
@@ -637,16 +643,66 @@ class Daemon:
                                f"Reviewer ({job.rung.vendor}) asked for:\n{notes}")
             return
         self._finish_run(job, r, "approve")
-        self._approved[task.id] = (job.rung, reasons)
+        self._approved[task.id] = (job.rung, task.title, self._pr_body(task, job.rung, reasons))
+        if not self._start_polish(task, now):
+            self._publish(task, now)
+
+    def _start_polish(self, task: Task, now: float) -> bool:
+        """One cheap read-only run that edits the PR title and body to the writing rules.
+        Skipped, and the draft published, whenever it cannot run; no origin means no PR."""
+        if not self.cfg.polish_pr_text or self._paused() or self._closed:
+            return False
+        try:
+            if not gitops.has_origin(Path(task.worktree)):
+                return False
+        except GitError:
+            return False  # _publish meets the same error and retries
+        rung = router.pick_polisher(self.store, self.cfg, now, self._running())
+        if rung is None:
+            return False
+        _, title, body = self._approved[task.id]
+        job = _Job(task=task, kind="polish", expect=State.REVIEWING, rung=rung)
+        self._start_run(job)
+        self._submit(job, self._polish_job, title, body)
+        return True
+
+    def _reaped_polish(self, job: _Job, task: Task, out: _Out, now: float) -> None:
+        r = out.run
+        if job.kill_requested and (r is None or r.exit_code != 0):
+            # Stays in 'reviewing' with the draft; a later tick publishes it.
+            self._finish_run(job, r, "killed")
+            return
+        reviewer, title, body = self._approved[task.id]
+        if out.error or r is None:
+            outcome = "failed"
+        elif r.rate_limited and not r.timed_out:
+            outcome = "rate_limited"
+            self._cooldown(job, r, now)
+        elif r.timed_out:
+            outcome = "timeout"
+        elif r.exit_code != 0:
+            outcome = "failed"
+        else:
+            try:
+                new_title, new_body = self._parse_output(job, r, parse_polish)
+                problem = polish_problem(body, new_title, new_body)
+            except ValueError as e:
+                problem = str(e)
+            if problem:
+                outcome = "rejected"
+                log.info("task %s: polished PR text rejected: %s", task.id, problem)
+            else:
+                outcome = "ok"
+                self._approved[task.id] = (reviewer, new_title.strip(), new_body)
+        self._finish_run(job, r, outcome)
         self._publish(task, now)
 
     def _publish(self, task: Task, now: float) -> None:
         """Push the approved branch and open (or find) its PR. A git or gh failure keeps the
         task in 'reviewing' to try again on a later tick, without reviewing it again."""
-        reviewer, reasons = self._approved[task.id]
+        reviewer, title, body = self._approved[task.id]
         try:
-            url = gitops.push_and_pr(Path(task.worktree), task.branch, task.title,
-                                     self._pr_body(task, reviewer, reasons))
+            url = gitops.push_and_pr(Path(task.worktree), task.branch, title, body)
         except GitError as e:
             failures = self._publish_failures.get(task.id, (0, 0.0))[0] + 1
             if failures >= MAX_PUBLISH_FAILURES:
@@ -667,12 +723,12 @@ class Daemon:
         self._approved.pop(task_id, None)
         self._publish_failures.pop(task_id, None)
 
-    def _parse_verdict(self, job: _Job, r: RunResult) -> tuple[bool, list[str]]:
+    def _parse_output(self, job: _Job, r: RunResult, parse: Callable[[str], tuple]) -> tuple:
         try:
-            return parse_verdict(r.final_message)
+            return parse(r.final_message)
         except ValueError:
             stdout = _tail_file(Path(str(self._run_log_base(job)) + ".out"), 200_000)
-            return parse_verdict(stdout)
+            return parse(stdout)
 
     def _pr_body(self, task: Task, reviewer: Rung, reasons: list[str]) -> str:
         notes = "\n".join(f"- {x}" for x in reasons) or "- (none)"

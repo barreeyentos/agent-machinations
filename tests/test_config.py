@@ -98,6 +98,38 @@ class ConfigTest(unittest.TestCase):
             with self.assertRaises(ConfigError, msg=line):
                 load_config(self.write((line + "\n" + MINIMAL).format(home=self.dir)))
 
+    def test_writing_cleanup_defaults_on(self):
+        cfg = load_config(self.write(MINIMAL.format(home=self.dir)))
+        self.assertIs(cfg.unslop_prose, True)
+        self.assertIs(cfg.polish_pr_text, True)
+        self.assertNotIn("polish", cfg.routing)  # optional; the compress ladder stands in
+        example = load_config(EXAMPLE)
+        self.assertIs(example.unslop_prose, True)
+        self.assertIs(example.polish_pr_text, True)
+        self.assertEqual(example.routing["polish"], example.routing["compress"])
+
+    def test_code_cleanup_switch(self):
+        self.assertIs(load_config(self.write(MINIMAL.format(home=self.dir))).deslop_code, True)
+        self.assertIs(load_config(EXAMPLE).deslop_code, True)
+        off = load_config(self.write(("deslop_code = false\n" + MINIMAL).format(home=self.dir)))
+        self.assertIs(off.deslop_code, False)
+        with self.assertRaises(ConfigError):
+            load_config(self.write(('deslop_code = "yes"\n' + MINIMAL).format(home=self.dir)))
+
+    def test_writing_cleanup_overrides(self):
+        text = "unslop_prose = false\npolish_pr_text = false\n" + MINIMAL
+        text = text.replace("compress = ", 'polish = [{{vendor = "codex", model = "p", '
+                                           'effort = "low"}}]\ncompress = ')
+        cfg = load_config(self.write(text.format(home=self.dir)))
+        self.assertIs(cfg.unslop_prose, False)
+        self.assertIs(cfg.polish_pr_text, False)
+        self.assertEqual(cfg.routing["polish"], [Rung("codex", "p", "low")])
+
+    def test_writing_cleanup_switches_must_be_booleans(self):
+        for line in ('unslop_prose = "no"', "polish_pr_text = 0"):
+            with self.assertRaises(ConfigError, msg=line):
+                load_config(self.write((line + "\n" + MINIMAL).format(home=self.dir)))
+
     def test_missing_review_route_raises(self):
         text = MINIMAL.format(home=self.dir).replace("review = ", "nope = ")
         with self.assertRaises(ConfigError):

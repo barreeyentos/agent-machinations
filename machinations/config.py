@@ -52,7 +52,7 @@ class Config:
     home: Path
     repos: dict[str, RepoCfg]
     vendors: dict[str, VendorCfg]
-    routing: dict[str, list[Rung]]  # must contain 'review' and 'compress'
+    routing: dict[str, list[Rung]]  # must contain 'review' and 'compress'; 'polish' optional
     risky_classes: frozenset[str]
     review_only_classes: frozenset[str]
     env_allow: list[str]
@@ -69,6 +69,11 @@ class Config:
     # classes may not change a matching file. Empty disables the check.
     protected_paths: tuple[str, ...] = DEFAULT_PROTECTED_PATHS
     protected_exempt_classes: frozenset[str] = DEFAULT_PROTECTED_EXEMPT
+    # Writing cleanup before a PR: the work brief carries the unslop rules, and a cheap run
+    # edits the PR title and description ('polish' route, else the 'compress' ladder).
+    deslop_code: bool = True
+    unslop_prose: bool = True
+    polish_pr_text: bool = True
 
     @property
     def db_path(self) -> Path:
@@ -141,6 +146,13 @@ def _strings(raw: dict, key: str, default) -> list[str]:
     return list(value)
 
 
+def _bool(raw: dict, key: str, default: bool) -> bool:
+    value = raw.get(key, default)
+    if not isinstance(value, bool):
+        raise ConfigError(f"{key} must be true or false")
+    return value
+
+
 def load_config(path: Path) -> Config:
     try:
         raw = tomllib.loads(Path(path).read_text())
@@ -158,6 +170,9 @@ def load_config(path: Path) -> Config:
         protected_paths=tuple(_strings(raw, "protected_paths", DEFAULT_PROTECTED_PATHS)),
         protected_exempt_classes=frozenset(_strings(raw, "protected_exempt_classes",
                                                     DEFAULT_PROTECTED_EXEMPT)),
+        deslop_code=_bool(raw, "deslop_code", True),
+        unslop_prose=_bool(raw, "unslop_prose", True),
+        polish_pr_text=_bool(raw, "polish_pr_text", True),
         **{k: raw[k] for k in TUNABLES if k in raw},
     )
 

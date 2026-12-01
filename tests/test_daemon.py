@@ -1,6 +1,7 @@
 import contextlib
 import dataclasses
 import io
+import json
 import os
 import subprocess
 import tempfile
@@ -9,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from machinations import briefs
 from machinations import daemon as daemon_mod
 from machinations.adapters import RunResult
 from machinations.cli import KILL_FILE, PAUSE_FILE
@@ -678,6 +680,220 @@ class PublishTests(DaemonTestBase):
         self.assertIn("remote: permission denied", self.reasons(tid)[-1])
         self.assertIn("5", self.reasons(tid)[-1])
         self.assertEqual(len(calls(self.tmp, "claude")), 1)
+
+
+DRAFT = ("Task body with `mach show 1` and https://example.invalid/notes.\n\n## Summary\n\n"
+         + "Some words here. " * 10 + "\n")
+POLISHED = DRAFT.replace("Task body with", "The body has")
+TIMED_OUT = RunResult(exit_code=-15, final_message="", tokens=None, rate_limited=False,
+                      reset_at=None, timed_out=True)
+
+
+class PolishTests(DaemonTestBase):
+    """The PR title and body run: codex works, claude reviews, agy (the compress ladder) polishes."""
+
+    def setUp(self):
+        super().setUp()
+        bare = self.tmp / "origin.git"
+        git(self.tmp, "init", "-q", "--bare", "-b", "main", str(bare))
+        git(self.repo, "remote", "add", "origin", str(bare))
+        git(self.repo, "push", "-q", "origin", "main")
+        self.published = []
+        patcher = mock.patch.object(daemon_mod.gitops, "pr_merged", return_value=False)
+        patcher.start()  # no real gh for the merge check
+        self.addCleanup(patcher.stop)
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+
+    def publish(self, *failures):
+        """Replace push_and_pr: fail with each GitError given, then record the title and body."""
+        errors = list(failures)
+
+        def push_and_pr(worktree, branch, title, body):
+            if errors:
+                raise errors.pop(0)
+            self.published.append((title, body))
+            return f"https://example.invalid/pr/{len(self.published)}"
+        return mock.patch.object(daemon_mod.gitops, "push_and_pr", side_effect=push_and_pr)
+
+    def polished(self, title="Polished title", body=POLISHED, **kw):
+        return message("agy", json.dumps({"title": title, "body": body}), **kw)
+
+    def assert_published_draft(self, tid, polish_outcome):
+        t = self.store.get(tid)
+        self.assertEqual((t.state, t.attempts, t.ladder_step), (State.AWAITING_HUMAN, 1, 0))
+        expected = [("work", "codex", "ok"), ("review", "claude", "approve")]
+        if polish_outcome:
+            expected.append(("polish", "agy", polish_outcome))
+        self.assertEqual(self.runs(tid), expected)
+        title, body = self.published[-1]
+        self.assertEqual(title, "T")
+        self.assertIn("## Reviewer notes", body)
+        self.assertIn("Opened by machinations.", body)
+
+    def test_happy_path_publishes_the_polished_text(self):
+        self.script("agy", self.polished())
+        real_run = daemon_mod.adapters.run
+        with mock.patch.object(Daemon, "_pr_body", return_value=DRAFT), \
+                mock.patch.object(daemon_mod.gitops, "_gh_existing_pr", return_value=None), \
+                mock.patch.object(daemon_mod.gitops, "_gh_pr_create",
+                                  return_value="https://example.invalid/pr/9") as create, \
+                mock.patch.object(daemon_mod.adapters, "run", wraps=real_run) as spy:
+            tid = self.add()
+            self.settle(self.daemon())
+        t = self.store.get(tid)
+        self.assertEqual((t.state, t.attempts, t.pr_url),
+                         (State.AWAITING_HUMAN, 1, "https://example.invalid/pr/9"))
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("review", "claude", "approve"),
+                                          ("polish", "agy", "ok")])
+        self.assertEqual(self.store.runs(tid)[-1].attempt, 1)
+        [c] = create.call_args_list
+        self.assertEqual(c.args[2:], ("Polished title", POLISHED))
+        self.assertIn("approved by claude", self.reasons(tid)[-1])
+        spec = spy.call_args_list[-1].args[0]
+        self.assertEqual((spec.vendor, spec.read_only, spec.schema, spec.writable),
+                         ("agy", True, briefs.POLISH_SCHEMA, []))
+        self.assertEqual(Path(spec.cwd).resolve(), Path(t.worktree).resolve())
+        [pcall] = calls(self.tmp, "agy")
+        self.assertIn("plan", pcall["argv"])
+        prompt = pcall["argv"][-1]
+        self.assertIn("Title: T\n", prompt)
+        self.assertIn(DRAFT.rstrip(), prompt)
+        self.assertIn("No AI vocabulary", prompt)
+
+    def test_every_fallback_publishes_the_draft(self):
+        real_run = daemon_mod.adapters.run
+
+        def run(spec, *a, **kw):
+            return TIMED_OUT if spec.vendor == "agy" and spec.prompt == "TIMEOUT" else \
+                real_run(spec, *a, **kw)
+
+        cases = [  # in order: rate_limited leaves agy cooling down for the no-polisher case
+            ("rejected", self.polished(title="two\nlines")),
+            ("unparseable", message("agy", "I tidied it up for you.")),
+            ("failed", {"exit": 1, "stdout": "", "stderr": "boom\n", "write": {}, "sleep": 0}),
+            ("timeout", None),
+            ("rate_limited", rate_limited()),
+            ("no polisher", None),
+        ]
+        d = self.daemon()
+        for name, entry in cases:
+            with self.subTest(name), self.publish(), \
+                    mock.patch.object(daemon_mod.adapters, "run", side_effect=run), \
+                    mock.patch.object(daemon_mod, "build_polish_brief",
+                                      side_effect=lambda t, b: "TIMEOUT" if name == "timeout"
+                                      else briefs.build_polish_brief(t, b)):
+                if entry is not None:
+                    self.script("agy", entry)
+                tid = self.add()
+                self.settle(d)
+                outcome = {"unparseable": "rejected", "no polisher": None}.get(name, name)
+                self.assert_published_draft(tid, outcome)
+                if name == "rate_limited":
+                    self.assertEqual(self.store.cooldown_until("agy"), self.clock.now + 900)
+
+    def test_switch_off_makes_no_polish_run(self):
+        self.script("agy", self.polished())
+        with self.publish():
+            tid = self.add()
+            self.settle(self.daemon(dataclasses.replace(self.cfg, polish_pr_text=False)))
+        self.assert_published_draft(tid, None)
+        self.assertEqual(calls(self.tmp, "agy"), [])
+
+    def test_no_origin_makes_no_polish_run(self):
+        git(self.repo, "remote", "remove", "origin")
+        self.script("agy", self.polished())
+        tid = self.add()
+        self.settle(self.daemon())
+        t = self.store.get(tid)
+        self.assertEqual((t.state, t.pr_url), (State.AWAITING_HUMAN, None))
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("review", "claude", "approve")])
+        self.assertEqual(calls(self.tmp, "agy"), [])
+
+    def test_paused_when_approved_publishes_the_draft(self):
+        self.script("claude", verdict("claude", sleep=1))
+        self.script("agy", self.polished())
+        with self.publish():
+            tid = self.add()
+            d = self.daemon()
+            self.wait_for_job_pid(d, tid, "review")
+            self.touch(PAUSE_FILE)
+            d.drain()
+        self.assert_published_draft(tid, None)
+
+    def test_publish_retry_reuses_the_polished_text(self):
+        self.script("agy", self.polished())
+        with mock.patch.object(Daemon, "_pr_body", return_value=DRAFT), \
+                self.publish(GitError("network is down")) as push:
+            tid = self.add()
+            d = self.daemon()
+            self.settle(d)
+            self.assertEqual(self.store.get(tid).state, State.REVIEWING)
+            self.clock.advance(daemon_mod.PUBLISH_RETRY_INTERVAL_S + 1)
+            d.tick()
+            self.assertEqual(push.call_count, 2)
+        self.assertEqual(self.published, [("Polished title", POLISHED)])
+        self.assertEqual(len(calls(self.tmp, "agy")), 1)
+        t = self.store.get(tid)
+        self.assertEqual((t.state, t.attempts), (State.AWAITING_HUMAN, 1))
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("review", "claude", "approve"),
+                                          ("polish", "agy", "ok")])
+
+    def start_slow_polish(self, d):
+        self.script("agy", self.polished(sleep=30))
+        tid = self.add()
+        job = self.wait_for_job_pid(d, tid, "polish")
+        self.wait_for_call("agy")
+        self.assertEqual(d._running()["agy"], 1)
+        self.assertEqual(job.expect, State.REVIEWING)
+        return tid
+
+    def assert_stopped_in_reviewing(self, d, tid, outcome):
+        self.assertEqual(d.in_flight, 0)
+        t = self.store.get(tid)
+        self.assertEqual((t.state, t.attempts, t.review_retries), (State.REVIEWING, 1, 0))
+        self.assertEqual(self.runs(tid), [("work", "codex", "ok"), ("review", "claude", "approve"),
+                                          ("polish", "agy", outcome)])
+        self.assertEqual(self.published, [])
+
+    def test_pause_kill_during_polish_stays_reviewing(self):
+        with self.publish():
+            d = self.daemon()
+            tid = self.start_slow_polish(d)
+            self.touch(PAUSE_FILE)
+            self.touch(KILL_FILE)
+            start = time.monotonic()
+            d.tick()
+            d.drain(timeout=10)
+            self.assertLess(time.monotonic() - start, 10)
+            self.assert_stopped_in_reviewing(d, tid, "killed")
+            (self.cfg.home / PAUSE_FILE).unlink()
+            self.settle(d)  # on resume the approved draft is published, not polished again
+        self.assert_published_draft(tid, "killed")
+        self.assertEqual(len(calls(self.tmp, "agy")), 1)
+
+    def test_close_during_polish_stays_reviewing(self):
+        with self.publish():
+            d = self.daemon()
+            tid = self.start_slow_polish(d)
+            start = time.monotonic()
+            d.close()
+            self.assertLess(time.monotonic() - start, 10)
+        self.assert_stopped_in_reviewing(d, tid, "killed")
+        self.assertEqual(self.store.open_runs(), [])
+
+    def test_cancel_during_polish_discards_it(self):
+        with self.publish():
+            d = self.daemon()
+            tid = self.start_slow_polish(d)
+            self.store.transition(tid, State.CANCELLED, reason="cancel by human")
+            d.tick()
+            d.drain(timeout=10)
+            self.settle(d)
+        self.assertEqual(d.in_flight, 0)
+        self.assertEqual(self.store.get(tid).state, State.CANCELLED)
+        self.assertEqual(self.runs(tid)[-1], ("polish", "agy", "discarded"))
+        self.assertEqual(self.published, [])
 
 
 class ControlTests(DaemonTestBase):

@@ -6,8 +6,18 @@ from string import Template
 from machinations.config import Config, RepoCfg
 from machinations.model import Task
 
-TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TEMPLATES = REPO_ROOT / "templates"
 PRACTICES_PATH = TEMPLATES / "practices.md"
+# The one copy of the writing rules: the vendored pstack skill, read as is.
+WRITING_RULES_PATH = REPO_ROOT / "skills" / "unslop" / "SKILL.md"
+# The one copy of the code cleanup rules: the vendored cursor-team-kit skill, read as is.
+CODE_CLEANUP_PATH = REPO_ROOT / "skills" / "deslop" / "SKILL.md"
+_CODE_CLEANUP_INTRO = (
+    "## Code cleanup\n\n"
+    "Before you write HANDOFF.md, check the code you added or changed in this task against the "
+    "rules below and fix what they describe. Leave code you did not touch alone. Run the verify "
+    "command again afterwards.\n\n")
 VERDICT_SCHEMA: dict = {
     "type": "object",
     "properties": {
@@ -17,6 +27,13 @@ VERDICT_SCHEMA: dict = {
     "required": ["verdict", "reasons"],
     "additionalProperties": False,  # codex rejects a strict schema without this
 }
+POLISH_SCHEMA: dict = {
+    "type": "object",
+    "properties": {"title": {"type": "string"}, "body": {"type": "string"}},
+    "required": ["title", "body"],
+    "additionalProperties": False,
+}
+POLISH_TITLE_MAX = 100
 DIFF_CAP_CHARS = 100_000
 HANDOFF_CAP_CHARS = 8_000
 # The standard per-repo documents, in brief order, each with when to read it. Briefs point
@@ -39,6 +56,14 @@ _WORK_READ_ONLY = (" Read-only for this task: do not change it; report needed ch
 _REVIEW_READ_ONLY = " Read-only for this task: the worker may not change it."
 _REVIEW_CHECKED = ("REQUIREMENTS.md", "ARCHITECTURE.md")
 _FENCE = re.compile(r"```[a-zA-Z]*\s*\n?(.*?)```", re.DOTALL)
+_URL = re.compile(r"https?://[^\s<>()\[\]{}\"'`]+")
+_CODE_SPAN = re.compile(r"`[^`\n]+`")
+_WRITING_INTRO = (
+    "## Writing rules\n\n"
+    "Before you write HANDOFF.md, apply these rules to the prose you added or changed in this "
+    "task: documentation, comments, docstrings and user-facing text. Leave prose you did not "
+    "touch alone. Do not change code behaviour, identifiers, or text inside code blocks to "
+    "satisfy a rule.\n\n")
 
 
 def truncate_tail(text: str, cap: int) -> str:
@@ -49,6 +74,25 @@ def truncate_tail(text: str, cap: int) -> str:
 
 def _render(name: str, **values: str) -> str:
     return Template((TEMPLATES / name).read_text()).safe_substitute(values)
+
+
+def _skill_body(path: Path) -> str:
+    text = path.read_text()
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 3)
+        if end != -1:
+            text = text[end + len("\n---\n"):]
+    return text.strip()
+
+
+def writing_rules() -> str:
+    """The body of skills/unslop/SKILL.md, frontmatter removed."""
+    return _skill_body(WRITING_RULES_PATH)
+
+
+def code_cleanup_rules() -> str:
+    """The body of skills/deslop/SKILL.md, frontmatter removed."""
+    return _skill_body(CODE_CLEANUP_PATH)
 
 
 def resolve_verify(task: Task, repo: RepoCfg) -> str | None:
@@ -107,6 +151,9 @@ def build_work_brief(task: Task, repo: RepoCfg, cfg: Config, *,
         repo_docs=_repo_docs(worktree, cfg, task.cls, _WORK_READ_ONLY),
         summary=task.summary or "(first attempt)",
         failure=failure if failure else "\n",
+        code_cleanup=(_CODE_CLEANUP_INTRO + code_cleanup_rules() + "\n\n"
+                      if cfg.deslop_code else ""),
+        writing=_WRITING_INTRO + writing_rules() + "\n\n" if cfg.unslop_prose else "",
     )
 
 
@@ -133,37 +180,66 @@ def build_compress_brief(summary: str, cap: int) -> str:
     )
 
 
-def _as_verdict(obj, depth: int = 0) -> tuple[bool, list[str]] | None:
+def build_polish_brief(title: str, body: str) -> str:
+    return (
+        "# Pull request text\n\n"
+        "Edit the draft title and description of a pull request below so they follow the "
+        "writing rules. Do not modify any files.\n\n"
+        "- Edit only to satisfy the rules.\n"
+        "- Keep every fact, number, file name, command, link, heading structure and the "
+        "meaning.\n"
+        "- Do not add content.\n"
+        "- Keep text inside code spans and code blocks unchanged.\n"
+        "- Keep the title under 72 characters.\n"
+        '- Return only the JSON object `{"title": "...", "body": "..."}`, no other text.\n\n'
+        "## Writing rules\n\n" + writing_rules() + "\n\n"
+        "## Draft\n\n"
+        "Title: " + title + "\n\n"
+        "Description, everything between the BEGIN and END lines:\n\n"
+        "BEGIN DESCRIPTION\n" + body.rstrip("\n") + "\nEND DESCRIPTION\n"
+    )
+
+
+def _verdict(obj: dict) -> tuple[bool, list[str]] | None:
+    v, reasons = obj["verdict"], obj.get("reasons", [])
+    if v not in ("approve", "changes"):
+        return None
+    if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
+        return None
+    return v == "approve", list(reasons)
+
+
+def _polish(obj: dict) -> tuple[str, str] | None:
+    title, body = obj.get("title"), obj.get("body")
+    if isinstance(title, str) and isinstance(body, str):
+        return title, body
+    return None
+
+
+def _as_answer(obj, key: str, convert, depth: int = 0):
+    """An object holding `key` converted, looking inside the vendors' envelopes."""
     if depth > 3:
         return None
     if isinstance(obj, str):
-        try:
-            return parse_verdict(obj, depth + 1)
-        except ValueError:
-            return None
+        return _find_answer(obj, key, convert, depth + 1)
     if not isinstance(obj, dict):
         return None
-    if "verdict" in obj:
-        v, reasons = obj["verdict"], obj.get("reasons", [])
-        if v not in ("approve", "changes"):
-            return None
-        if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
-            return None
-        return v == "approve", list(reasons)
-    for key in ("structured_output", "result"):
-        if key in obj:
-            found = _as_verdict(obj[key], depth + 1)
+    if key in obj:
+        return convert(obj)
+    for k in ("structured_output", "result"):
+        if k in obj:
+            found = _as_answer(obj[k], key, convert, depth + 1)
             if found:
                 return found
     return None
 
 
-def parse_verdict(text: str, _depth: int = 0) -> tuple[bool, list[str]]:
+def _find_answer(text: str, key: str, convert, depth: int = 0):
     text = text.strip()
     candidates = [text] + [m.group(1).strip() for m in _FENCE.finditer(text)]
     for c in candidates:
         try:
-            found = _as_verdict(json.loads(c), _depth)
+            found = _as_answer(json.loads(c), key, convert, depth)
         except ValueError:
             continue
         if found:
@@ -174,10 +250,49 @@ def parse_verdict(text: str, _depth: int = 0) -> tuple[bool, list[str]]:
             obj, _ = dec.raw_decode(text, m.start())
         except ValueError:
             continue
-        found = _as_verdict(obj, _depth)
+        found = _as_answer(obj, key, convert, depth)
         if found:
             return found
-    raise ValueError("no parseable verdict in reviewer output")
+    return None
+
+
+def parse_verdict(text: str) -> tuple[bool, list[str]]:
+    found = _find_answer(text, "verdict", _verdict)
+    if not found:
+        raise ValueError("no parseable verdict in reviewer output")
+    return found
+
+
+def parse_polish(text: str) -> tuple[str, str]:
+    found = _find_answer(text, "title", _polish)
+    if not found:
+        raise ValueError("no parseable title and body in polish output")
+    return found
+
+
+def _urls(text: str) -> set[str]:
+    return {u.rstrip(".,;:!?") for u in _URL.findall(text)}
+
+
+def polish_problem(draft_body: str, title: str, body: str) -> str | None:
+    """Why an edited PR title and body cannot replace the draft, or None if they can."""
+    if not title.strip():
+        return "empty title"
+    if "\n" in title.strip() or "\r" in title.strip():
+        return "title is more than one line"
+    if len(title.strip()) > POLISH_TITLE_MAX:
+        return f"title is over {POLISH_TITLE_MAX} characters"
+    if not body.strip():
+        return "empty body"
+    if not 0.5 * len(draft_body) <= len(body) <= 1.5 * len(draft_body):
+        return f"body length {len(body)} is outside 50-150% of the draft's {len(draft_body)}"
+    lost = sorted(_urls(draft_body) - _urls(body))
+    if lost:
+        return f"link dropped: {lost[0]}"
+    lost = sorted(s for s in set(_CODE_SPAN.findall(draft_body)) if s not in body)
+    if lost:
+        return f"code span dropped: {lost[0]}"
+    return None
 
 
 def read_handoff(worktree: Path) -> str:
