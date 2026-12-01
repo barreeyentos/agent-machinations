@@ -8,6 +8,7 @@
   },
   "homepage": "https://github.com/barreeyentos/agent-machinations",
   "repository": "https://github.com/barreeyentos/agent-machinations",
+  "license": "MIT",
   "keywords": [
     "planning",
     "spec",

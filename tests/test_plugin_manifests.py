@@ -47,11 +47,10 @@ class PluginManifestTests(unittest.TestCase):
             self.assertNotIn("/Users/", text, path.name)
             self.assertNotIn("@", text.replace("machinations@machinations", ""), path.name)
 
-    def test_no_license_is_claimed_without_a_license_file(self):
-        if not list(ROOT.glob("LICENSE*")):
-            for path in (CLAUDE, CODEX, AGY):
-                self.assertNotIn("license", load(path), path.name)
-
+    def test_manifests_name_the_license_in_the_license_file(self):
+        self.assertTrue((ROOT / "LICENSE").read_text().startswith("MIT License"))
+        for path in (CLAUDE, CODEX, AGY):
+            self.assertEqual(load(path)["license"], "MIT", path.name)
 
 if __name__ == "__main__":
     unittest.main()

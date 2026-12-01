@@ -128,3 +128,7 @@ On Mondays `machinations.reflect` builds a failure report from the ledger with S
     python3 -m unittest discover -s tests -v
 
 Tests use fake CLI executables and a temporary home. They never call a real agent or the network.
+
+## License
+
+MIT. See `LICENSE`. The vendored skills in `skills/` keep their own notices in `THIRD_PARTY_NOTICES.md`.
