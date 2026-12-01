@@ -106,6 +106,16 @@ Every morning `machinations.digest` writes `~/.machinations/digests/YYYY-MM-DD.m
 
 On Mondays `machinations.reflect` builds a failure report from the ledger with SQL, then queues one task on the `self` repo asking a model to propose changes to routing, templates or verify config. The result is a PR; nothing changes until you merge it. It adds no task when there were no failures or no `self` repo is registered.
 
+## Update
+
+`mach update` brings the clone, the plugin in each agent CLI and the daemon to the same code. Nothing updates until you run it.
+
+1. It runs `git pull --ff-only` in the clone the `mach` command runs from. If the pull fails, it stops there.
+2. It updates the plugin in Claude Code and Codex from GitHub and installs it again in Antigravity from the clone. A CLI that is not installed is skipped. A CLI that fails is reported and the others still run.
+3. If the pull changed the code, it restarts `machd`. It does not restart while a task is running, verifying or in review. It tells you, and the daemon keeps the old code until you run `mach update --no-pull --restart`.
+
+`--no-pull` skips step 1. `--restart` restarts the daemon even if the code did not change or tasks are in progress; a running task goes back to `queued` without losing an attempt. The command exits 2 if the pull or any CLI failed. It does not reinstall the launchd jobs: after a change under `launchd/`, run `sh launchd/install.sh` again.
+
 ## Pause and kill
 
 - `mach pause`: stop starting new work; running jobs finish.

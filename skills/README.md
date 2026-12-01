@@ -55,9 +55,12 @@ Start a new session afterwards. The plugin installs the skills only. Run the set
 
 What was checked on a machine with Claude Code 2.1.332, Codex CLI 0.169.0 and agy 1.5.20:
 
-- Claude Code: `claude plugin validate` passes for the plugin and for the marketplace file. The install commands were not run.
-- Codex: adding this repo as a local marketplace and running `codex plugin add machinations@machinations` installed all ten skills, in a temporary Codex home. Adding the marketplace by its GitHub name was not run.
-- Antigravity: `agy plugin validate` passes and counts ten skills. `agy plugin install` was not run.
+- Claude Code: the two install commands above installed version 0.2.0 from GitHub.
+- Codex: the two install commands above installed version 0.2.0 from GitHub.
+- Antigravity: `agy plugin install` from a clone installed all ten skills.
+- `mach update --no-pull` ran its update commands in all three with the plugin already installed, and each one succeeded.
+
+To update the plugin later, run `mach update`. It pulls the clone, updates the plugin in all three CLIs and restarts the daemon if the code changed. Claude Code can also update on its own: set `"autoUpdate": true` on the `machinations` entry under `extraKnownMarketplaces` in `~/.claude/settings.json`. Codex and Antigravity have no such setting.
 
 The manifests are `.claude-plugin/`, `.codex-plugin/`, `.agents/plugins/marketplace.json` and `.antigravity-plugin/`. A test keeps their name and version the same.
 
