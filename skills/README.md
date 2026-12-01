@@ -29,9 +29,38 @@ These skills are the planning front end for machinations. You run them in your o
 
 Each skill stops for your approval before it queues anything or overwrites a file. Commit the spec, `REQUIREMENTS.md`, `VERIFY.md` and any check scripts to the default branch before running `mach plan`, because every task's worktree starts from that branch. A task that depends on another starts only after that one is merged, so keep dependency chains short.
 
+## Install as a plugin
+
+The repo root is a plugin for all three agent CLIs. Each one installs the nine skills in this folder.
+
+Claude Code:
+
+    claude plugin marketplace add barreeyentos/agent-machinations
+    claude plugin install machinations@machinations
+
+Codex:
+
+    codex plugin marketplace add barreeyentos/agent-machinations
+    codex plugin add machinations@machinations
+
+Antigravity installs from a directory, so clone the repo first:
+
+    git clone https://github.com/barreeyentos/agent-machinations
+    agy plugin install agent-machinations
+
+Start a new session afterwards. The plugin installs the skills only. The `mach` command the skills call comes from this repo's `bin/` folder; see the top-level README.
+
+What was checked on a machine with Claude Code 2.1.332, Codex CLI 0.169.0 and agy 1.5.20:
+
+- Claude Code: `claude plugin validate` passes for the plugin and for the marketplace file. The install commands were not run.
+- Codex: adding this repo as a local marketplace and running `codex plugin add machinations@machinations` installed all nine skills, in a temporary Codex home. Adding the marketplace by its GitHub name was not run.
+- Antigravity: `agy plugin validate` passes and counts nine skills. `agy plugin install` was not run.
+
+The manifests are `.claude-plugin/`, `.codex-plugin/`, `.agents/plugins/marketplace.json` and `.antigravity-plugin/`. A test keeps their name and version the same.
+
 ## Install by copying
 
-Until plugin packaging exists, copy each skill folder whole into a folder your agent CLI reads, so `spec-template.md`, `example.tasks.toml` and `references/` come along. For example, for Claude Code, run this from this repo's root:
+Without the plugin, copy each skill folder whole into a folder your agent CLI reads, so `spec-template.md`, `example.tasks.toml` and `references/` come along. For example, for Claude Code, run this from this repo's root:
 
     mkdir -p ~/.claude/skills
     for s in skills/*/; do cp -R "${s%/}" ~/.claude/skills/; done

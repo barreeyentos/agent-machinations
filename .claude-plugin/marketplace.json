@@ -1,0 +1,19 @@
+{
+  "name": "machinations",
+  "description": "Marketplace for the machinations planning skills",
+  "owner": {
+    "name": "barreeyentos"
+  },
+  "plugins": [
+    {
+      "name": "machinations",
+      "description": "Planning skills for the machinations control plane: take an idea to a spec, a spec to executable checks, and a spec to a task file that the mach CLI queues.",
+      "version": "0.1.0",
+      "source": "./",
+      "author": {
+        "name": "barreeyentos",
+        "url": "https://github.com/barreeyentos"
+      }
+    }
+  ]
+}

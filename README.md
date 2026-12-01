@@ -11,6 +11,10 @@ machinations is a background daemon, `machd`, and a CLI, `mach`, that hand scope
 
 Put `bin/mach` on your PATH, or call it by full path.
 
+To install the planning skills in your agent CLI, see "Install as a plugin" in `skills/README.md`. For Claude Code:
+
+    /plugin install machinations --marketplace barreeyentos/agent-machinations
+
 ## Register a repo
 
 Add a section to the config. The verify names are what tasks refer to as `@name`.
