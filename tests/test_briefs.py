@@ -90,6 +90,23 @@ class WorkBriefTests(unittest.TestCase):
         self.assertIn("cost is $5 and $x", b)
 
 
+    def test_spec_line_only_when_the_task_has_a_spec(self):
+        self.assertNotIn("Spec:", briefs.build_work_brief(make_task(), make_repo(), make_cfg()))
+        with tempfile.TemporaryDirectory() as d:
+            wt = Path(d)
+            t = make_task(spec="docs/specs/reset.md")
+            b = briefs.build_work_brief(t, make_repo(), make_cfg(), worktree=wt)
+            self.assertIn("Spec: docs/specs/reset.md (not found in the worktree;", b)
+            (wt / "docs" / "specs").mkdir(parents=True)
+            (wt / "docs" / "specs" / "reset.md").write_text("SPEC-BODY\n")
+            b = briefs.build_work_brief(t, make_repo(), make_cfg(), worktree=wt)
+            self.assertIn("Spec: docs/specs/reset.md \u2014 read the parts covering the requirement "
+                          "IDs named in the acceptance criteria.", b)
+            self.assertNotIn("not found", b)
+            self.assertNotIn("SPEC-BODY", b)  # a pointer, never the contents
+            self.assertLess(b.index("frob returns 42"), b.index("Spec:"))
+
+
 class RepoDocsTests(unittest.TestCase):
     ALL = ("AGENTS.md", "CLAUDE.md", "ARCHITECTURE.md", "REQUIREMENTS.md", "VERIFY.md",
            "DECISIONS.md", "PITFALLS.md")

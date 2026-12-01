@@ -510,6 +510,132 @@ class ProtectedPathTests(DaemonTestBase):
         self.assertIn("against REQUIREMENTS.md", rcall["stdin"])
 
 
+class DependencyTests(DaemonTestBase):
+    def to_done(self, tid):
+        for s in (State.RUNNING, State.REVIEWING, State.AWAITING_HUMAN, State.DONE):
+            self.store.transition(tid, s, reason="test")
+
+    def stuck(self):
+        """A queued task that cannot be dispatched: its pinned vendor is cooling down."""
+        self.store.set_cooldown("agy", self.clock.now + 100_000, "test")
+        return self.add(pinned_vendor="agy")
+
+    def test_dependent_waits_while_its_dependency_is_not_done(self):
+        setups = {
+            "queued": lambda: self.stuck(),
+            "running": lambda: self.store.transition(self.add(), State.RUNNING, reason="t").id,
+            "awaiting_human": lambda: [self.store.transition(tid, s, reason="t") for tid in
+                                       [self.add()] for s in (State.RUNNING, State.REVIEWING,
+                                                              State.AWAITING_HUMAN)][-1].id,
+            "escalated": lambda: self.store.transition(self.add(), State.ESCALATED, reason="t").id,
+        }
+        d = self.daemon()
+        for state, make in setups.items():
+            with self.subTest(state=state):
+                dep = make()
+                self.assertEqual(self.store.get(dep).state, state)
+                tid = self.add(after=(dep,))
+                d.tick()
+                d.drain()
+                self.assertEqual(self.store.get(tid).state, State.QUEUED)
+                self.assertEqual(self.store.runs(tid), [])
+        self.assertEqual(calls(self.tmp, "codex"), [])
+        self.assertEqual(calls(self.tmp, "claude"), [])
+
+    def test_dependent_is_dispatched_once_its_dependency_is_done(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        first, second = self.add(), self.stuck()
+        tid = self.add(after=(first, second))
+        self.to_done(first)
+        d = self.daemon()
+        d.tick()
+        d.drain()
+        self.assertEqual(self.store.runs(tid), [])
+        self.to_done(second)
+        self.settle(d)
+        self.assertEqual(self.store.get(tid).state, State.AWAITING_HUMAN)
+
+    def test_cancelled_dependency_escalates_without_stopping_the_loop(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        dep = self.add()
+        self.store.transition(dep, State.CANCELLED, reason="t")
+        tid = self.add(after=(dep,))
+        other = self.add()
+        d = self.daemon()
+        d.tick()
+        t = self.store.get(tid)
+        self.assertEqual(t.state, State.ESCALATED)
+        self.assertEqual(self.reasons(tid)[-1], f"dependency {dep} was cancelled")
+        self.assertEqual(self.store.runs(tid), [])
+        self.assertEqual(self.store.get(other).state, State.RUNNING)  # same tick
+        self.settle(d)
+        self.assertEqual(self.store.get(other).state, State.AWAITING_HUMAN)
+
+    def test_one_bad_task_does_not_stop_dispatch(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        tid = self.add(after=(self.stuck(),))
+        other = self.add()
+        d = self.daemon()
+        real_get = self.store.get
+
+        def get(task_id):
+            if task_id == tid + 100:
+                raise RuntimeError("boom")
+            return real_get(task_id)
+
+        bad = dataclasses.replace(self.store.get(tid), after=(tid + 100,))
+        real_list = self.store.list
+        with mock.patch.object(self.store, "get", get), \
+                mock.patch.object(self.store, "list",
+                                  lambda states=None: [bad if t.id == tid else t
+                                                       for t in real_list(states)]):
+            d.tick()
+        self.assertEqual(self.store.get(tid).state, State.ESCALATED)
+        self.assertEqual(self.store.get(other).state, State.RUNNING)
+        self.settle(d)
+
+    def test_waiting_holds_across_a_restart(self):
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        dep = self.add()
+        self.store.transition(dep, State.RUNNING, reason="t")
+        tid = self.add(after=(dep,))
+        d = self.daemon()
+        d.tick()
+        d.close()
+        d2 = self.daemon()
+        d2.tick()
+        d2.drain()
+        self.assertEqual(self.store.runs(tid), [])
+        self.assertEqual(self.store.get(tid).state, State.QUEUED)
+        for s in (State.REVIEWING, State.AWAITING_HUMAN, State.DONE):
+            self.store.transition(dep, s, reason="t")
+        self.settle(d2)
+        self.assertEqual(self.store.get(tid).state, State.AWAITING_HUMAN)
+
+    def test_spec_pointer_in_the_work_brief(self):
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "spec.md").write_text("R1: result is good\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-q", "-m", "spec")
+        self.script("codex", work())
+        self.script("claude", verdict("claude"))
+        found = self.add(spec="docs/spec.md", pinned_vendor="codex")
+        missing = self.add(spec="docs/missing.md", pinned_vendor="codex")
+        self.settle(self.daemon())
+        stdins = [c["stdin"] for c in calls(self.tmp, "codex")]
+        [with_spec] = [b for b in stdins if "Spec: docs/spec.md" in b]
+        [without] = [b for b in stdins if "Spec: docs/missing.md" in b]
+        self.assertIn("Spec: docs/spec.md \u2014 read the parts covering the requirement IDs "
+                      "named in the acceptance criteria.", with_spec)
+        self.assertIn("Spec: docs/missing.md (not found in the worktree;", without)
+        for tid in (found, missing):
+            self.assertEqual(self.store.get(tid).state, State.AWAITING_HUMAN)
+
+
 class PublishTests(DaemonTestBase):
     def test_push_failure_stays_reviewing_and_retries_without_a_new_review(self):
         self.script("codex", work())

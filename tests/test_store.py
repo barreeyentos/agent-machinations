@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -14,6 +15,66 @@ ARGS = dict(
     acceptance="it is done",
     verify_cmd="@test",
 )
+
+# The schema before task dependencies and spec paths, kept verbatim to test the upgrade.
+OLD_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo TEXT NOT NULL,
+    cls TEXT NOT NULL,
+    title TEXT NOT NULL,
+    statement TEXT NOT NULL,
+    acceptance TEXT NOT NULL,
+    verify_cmd TEXT,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    ladder_step INTEGER NOT NULL DEFAULT 0,
+    review_retries INTEGER NOT NULL DEFAULT 0,
+    pinned_vendor TEXT,
+    author_vendor TEXT,
+    branch TEXT,
+    worktree TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    last_failure TEXT NOT NULL DEFAULT '',
+    pr_url TEXT,
+    state_since REAL NOT NULL,
+    created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    kind TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    vendor TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL,
+    pid INTEGER,
+    started REAL NOT NULL,
+    ended REAL,
+    exit_code INTEGER,
+    outcome TEXT,
+    tokens INTEGER
+);
+CREATE INDEX IF NOT EXISTS runs_vendor_started ON runs(vendor, started);
+CREATE TABLE IF NOT EXISTS cooldowns (
+    vendor TEXT PRIMARY KEY,
+    until REAL NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,          -- 'transition' | 'run' | 'cooldown'
+    task_id INTEGER,
+    run_id INTEGER,
+    vendor TEXT,
+    from_state TEXT,
+    to_state TEXT,
+    reason TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ledger_task ON ledger(task_id);
+"""
 
 
 class StoreTest(unittest.TestCase):
@@ -162,6 +223,75 @@ class StoreTest(unittest.TestCase):
         self.store = Store(self.path)
         self.assertEqual(self.store.get(t.id), t)
         self.assertEqual(self.store.cooldown_until("agy"), 10.0)
+
+    def test_after_and_spec_round_trip(self):
+        a = self.store.add_task(**ARGS)
+        b = self.store.add_task(**ARGS)
+        c = self.store.add_task(**ARGS, after=(b.id, a.id), spec="docs/specs/x.md")
+        self.assertEqual(c.after, (a.id, b.id))
+        self.assertEqual(c.spec, "docs/specs/x.md")
+        self.assertEqual((a.after, a.spec), ((), None))
+        self.assertEqual(self.store.get(c.id), c)
+        self.assertEqual([t.after for t in self.store.list()], [(), (), (a.id, b.id)])
+        self.store.close()
+        self.store = Store(self.path)
+        self.assertEqual(self.store.get(c.id), c)
+
+    def test_unknown_after_id_raises_keyerror_and_adds_nothing(self):
+        a = self.store.add_task(**ARGS)
+        with self.assertRaises(KeyError):
+            self.store.add_task(**ARGS, after=(a.id, 999))
+        self.assertEqual([t.id for t in self.store.list()], [a.id])
+
+    def test_add_tasks_links_by_index_in_one_go(self):
+        old = self.store.add_task(**ARGS)
+        added = self.store.add_tasks([
+            dict(ARGS, title="first", spec="s.md"),
+            dict(ARGS, title="second", after_index=[0], after=[old.id]),
+            dict(ARGS, title="third", after_index=[0, 1], needs_approval=True),
+        ])
+        first, second, third = added
+        self.assertEqual([t.title for t in added], ["first", "second", "third"])
+        self.assertEqual(first.after, ())
+        self.assertEqual(second.after, tuple(sorted((old.id, first.id))))
+        self.assertEqual(third.after, (first.id, second.id))
+        self.assertEqual(third.state, State.AWAITING_APPROVAL)
+        self.assertEqual(first.spec, "s.md")
+        self.assertEqual(self.store.get(third.id), third)
+
+    def test_add_tasks_is_all_or_nothing(self):
+        bad_entries = (
+            dict(ARGS, after=[999]),            # unknown id
+            dict(ARGS, after_index=[2]),        # not an earlier entry
+            dict(ARGS, bogus=1),                # unknown field
+            {"repo": "self"},                   # missing fields
+        )
+        for bad in bad_entries:
+            with self.subTest(bad=bad), self.assertRaises((KeyError, ValueError, TypeError)):
+                self.store.add_tasks([dict(ARGS), bad, dict(ARGS, after_index=[0])])
+            self.assertEqual(self.store.list(), [])
+            self.assertEqual(self.store.ledger(), [])
+
+    def test_old_schema_database_is_upgraded_in_place(self):
+        self.store.close()
+        path = Path(self.tmp.name) / "old.db"
+        db = sqlite3.connect(path)
+        db.executescript(OLD_SCHEMA)
+        db.execute("INSERT INTO tasks (repo, cls, title, statement, acceptance, verify_cmd, state,"
+                   " state_since, created) VALUES ('self', 'feature', 'old', 's', 'a', '@test',"
+                   " 'queued', 1.0, 1.0)")
+        db.commit()
+        db.close()
+        self.store = Store(path)
+        [old] = self.store.list()
+        self.assertEqual((old.title, old.state, old.after, old.spec),
+                         ("old", State.QUEUED, (), None))
+        new = self.store.add_task(**ARGS, after=(old.id,), spec="docs/s.md")
+        self.assertEqual((new.after, new.spec), ((old.id,), "docs/s.md"))
+        self.store.close()
+        self.store = Store(path)  # a second open finds it already upgraded
+        self.assertEqual(self.store.get(new.id), new)
+        self.assertEqual(self.store.get(old.id), old)
 
     def test_concurrent_transitions_from_threads_do_not_corrupt(self):
         tasks = [self.store.add_task(**ARGS) for _ in range(50)]

@@ -1,7 +1,9 @@
 import argparse
+import re
 import sys
 import time
-from pathlib import Path
+import tomllib
+from pathlib import Path, PurePosixPath
 
 from .briefs import REPO_DOCS, TEMPLATES
 from .config import Config, ConfigError, default_config_path, load_config
@@ -11,6 +13,9 @@ from .store import Store
 PAUSE_FILE = "PAUSE"
 KILL_FILE = "KILL"
 WAKE_FILE = "wake"
+PLAN_FIELDS = frozenset({"repo", "spec", "task"})
+PLAN_TASK_FIELDS = ("key", "class", "title", "statement", "accept", "verify", "after", "vendor")
+PLAN_KEY = re.compile(r"[a-z0-9-]+")
 
 
 class UserError(Exception):
@@ -39,24 +44,61 @@ def _move(store: Store, task_id: int, to: State, reason: str, **fields):
         raise UserError(f"task {task_id} is {cur}; cannot go to {to}") from None
 
 
+def _unknown_repo(cfg: Config, repo) -> str:
+    return f"unknown repo {repo!r}; known: {', '.join(sorted(cfg.repos)) or 'none'}"
+
+
+def _task_errors(cfg: Config, repo: str | None, cls: str, vendor: str | None,
+                 verify: str | None) -> list[str]:
+    """The checks `mach add` and `mach plan` share. `repo` is a known repo, or None to skip
+    the checks that need one."""
+    errors = []
+    if cls not in cfg.routing:
+        errors.append(f"unknown class {cls!r}; known: {', '.join(sorted(cfg.routing))}")
+    if vendor is not None and vendor not in cfg.vendors:
+        errors.append(f"unknown vendor {vendor!r}; known: {', '.join(sorted(cfg.vendors))}")
+    elif vendor is not None and cls in cfg.routing:
+        ladder = sorted({r.vendor for r in cfg.routing[cls]})
+        if vendor not in ladder:
+            errors.append(f"vendor {vendor!r} has no rung for class {cls!r}, so the task "
+                          f"could never be dispatched; that class uses: {', '.join(ladder)}")
+    if repo is not None and verify is not None and verify.startswith("@"):
+        name = verify[1:]
+        if name not in cfg.repos[repo].verify:
+            errors.append(f"repo {repo!r} has no verify command named {name!r}")
+    return errors
+
+
+def _spec_error(spec) -> str | None:
+    path = PurePosixPath(spec) if isinstance(spec, str) and spec.strip() else None
+    if path is None or path.is_absolute() or ".." in path.parts:
+        return f"spec must be a relative path inside the repo, got {spec!r}"
+    return None
+
+
+def _waiting_on(store: Store, t) -> list[int]:
+    """The dependencies a queued task is still waiting for."""
+    if t.state != State.QUEUED:
+        return []
+    return [dep for dep in t.after if store.get(dep).state != State.DONE]
+
+
 def cmd_add(cfg, store, a):
     if a.repo not in cfg.repos:
-        raise UserError(f"unknown repo {a.repo!r}; known: {', '.join(sorted(cfg.repos)) or 'none'}")
-    if a.cls not in cfg.routing:
-        raise UserError(f"unknown class {a.cls!r}; known: {', '.join(sorted(cfg.routing))}")
-    if a.vendor is not None and a.vendor not in cfg.vendors:
-        raise UserError(f"unknown vendor {a.vendor!r}; known: {', '.join(sorted(cfg.vendors))}")
-    if a.vendor is not None:
-        ladder = sorted({r.vendor for r in cfg.routing[a.cls]})
-        if a.vendor not in ladder:
-            raise UserError(f"vendor {a.vendor!r} has no rung for class {a.cls!r}, so the task "
-                            f"could never be dispatched; that class uses: {', '.join(ladder)}")
+        raise UserError(_unknown_repo(cfg, a.repo))
+    errors = _task_errors(cfg, a.repo, a.cls, a.vendor, a.verify)
     if a.verify is None and a.cls not in cfg.review_only_classes:
-        raise UserError(f"--verify is required for class {a.cls!r}")
-    if a.verify is not None and a.verify.startswith("@"):
-        name = a.verify[1:]
-        if name not in cfg.repos[a.repo].verify:
-            raise UserError(f"repo {a.repo!r} has no verify command named {name!r}")
+        errors.append(f"--verify is required for class {a.cls!r}")
+    if a.spec is not None and _spec_error(a.spec):
+        errors.append(_spec_error(a.spec))
+    after = ()
+    if a.after is not None:
+        try:
+            after = tuple(int(x) for x in a.after.split(","))
+        except ValueError:
+            errors.append(f"--after takes task ids separated by commas, got {a.after!r}")
+    if errors:
+        raise UserError(errors[0])
     if a.file:
         try:
             statement = Path(a.file).expanduser().read_text()
@@ -64,13 +106,117 @@ def cmd_add(cfg, store, a):
             raise UserError(f"cannot read {a.file}: {e}") from None
     else:
         statement = a.statement or a.title
-    task = store.add_task(
-        repo=a.repo, cls=a.cls, title=a.title, statement=statement,
-        acceptance=a.accept or "", verify_cmd=a.verify, pinned_vendor=a.vendor,
-        needs_approval=a.cls in cfg.risky_classes,
-    )
+    try:
+        task = store.add_task(
+            repo=a.repo, cls=a.cls, title=a.title, statement=statement,
+            acceptance=a.accept or "", verify_cmd=a.verify, pinned_vendor=a.vendor,
+            needs_approval=a.cls in cfg.risky_classes, after=after, spec=a.spec,
+        )
+    except KeyError as e:
+        raise UserError(f"--after: no such task: {e.args[0]}") from None
     wake(cfg)
     print(task.id)
+
+
+def _read_plan(cfg: Config, path: str) -> tuple[str, str | None, list[dict], list[int]]:
+    """Reads and checks a task file. Returns the repo, the spec, the [[task]] tables and
+    their indexes in dependency order. Raises UserError listing every problem found."""
+    try:
+        with open(Path(path).expanduser(), "rb") as f:
+            raw = tomllib.load(f)
+    except OSError as e:
+        raise UserError(f"cannot read {path}: {e.strerror or e}") from None
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise UserError(f"{path}: invalid TOML: {e}") from None
+    errors = [f"unknown top-level field {k!r}" for k in raw if k not in PLAN_FIELDS]
+    repo = raw.get("repo")
+    if repo is None:
+        errors.append("missing required field 'repo'")
+    elif not isinstance(repo, str) or repo not in cfg.repos:
+        errors.append(_unknown_repo(cfg, repo))
+        repo = None
+    spec = raw.get("spec")
+    if spec is not None and _spec_error(spec):
+        errors.append(_spec_error(spec))
+    tasks = raw.get("task", [])
+    if not isinstance(tasks, list) or not all(isinstance(t, dict) for t in tasks):
+        errors.append("task must be an array of tables, each starting with [[task]]")
+        tasks = []
+    elif not tasks:
+        errors.append("no [[task]] entries")
+    keys: dict[str, int] = {}
+    deps: dict[int, list[str]] = {}
+    labels = [f"task {i + 1}" + (f" ({t['key']})" if isinstance(t.get("key"), str) and t["key"]
+                                 else "") for i, t in enumerate(tasks)]
+    for i, t in enumerate(tasks):
+        key = t.get("key")
+        errs = [f"unknown field {k!r}" for k in t if k not in PLAN_TASK_FIELDS]
+        ok = {}  # the string fields that are present and well-formed
+        for name in ("key", "class", "title", "statement", "accept", "verify", "vendor"):
+            value = t.get(name)
+            if isinstance(value, str) and value.strip():
+                ok[name] = value
+            elif value is not None:
+                errs.append(f"field {name!r} must be a non-empty string")
+        review_only = ok.get("class") in cfg.review_only_classes
+        for name in ("key", "class", "title", "statement", "accept", "verify"):
+            if t.get(name) is None and not (review_only and name in ("accept", "verify")):
+                errs.append(f"missing required field {name!r}")
+        if "key" in ok:
+            if not PLAN_KEY.fullmatch(key):
+                errs.append(f"key {key!r} must match [a-z0-9-]+")
+            elif key in keys:
+                errs.append(f"duplicate key {key!r} (also task {keys[key] + 1})")
+            else:
+                keys[key] = i
+        if "class" in ok:
+            errs += _task_errors(cfg, repo, ok["class"], ok.get("vendor"), ok.get("verify"))
+        after = t.get("after", [])
+        if isinstance(after, list) and all(isinstance(k, str) for k in after):
+            deps[i] = after
+        else:
+            errs.append("field 'after' must be a list of task keys")
+        errors += [f"{labels[i]}: {e}" for e in errs]
+    for i, after in deps.items():
+        for k in after:
+            if k not in keys:
+                errors.append(f"{labels[i]}: after names undefined key {k!r}")
+    # Dependency order: repeatedly take the first task, in file order, whose dependencies
+    # are all placed. What is left is in a cycle or depends on one.
+    graph = {i: {keys[k] for k in deps.get(i, []) if k in keys} for i in keys.values()}
+    order: list[int] = []
+    pending = sorted(graph)
+    while ready := [i for i in pending if graph[i] <= set(order)]:
+        order.append(ready[0])
+        pending.remove(ready[0])
+    while tail := [i for i in pending if not any(i in graph[j] for j in pending)]:
+        pending = [i for i in pending if i not in tail]  # drop those only waiting on a cycle
+    if pending:
+        errors.append("dependency cycle among: " + ", ".join(tasks[i]["key"] for i in pending))
+    if errors:
+        raise UserError("\n".join(errors))
+    return repo, spec, tasks, order
+
+
+def cmd_plan(cfg, store, a):
+    repo, spec, tasks, order = _read_plan(cfg, a.file)
+    position = {tasks[i]["key"]: n for n, i in enumerate(order)}
+    if a.dry_run:
+        for i in order:
+            after = tasks[i].get("after", [])
+            print(tasks[i]["key"] + (f" (after {', '.join(after)})" if after else ""))
+        return
+    added = store.add_tasks([
+        dict(repo=repo, cls=tasks[i]["class"], title=tasks[i]["title"],
+             statement=tasks[i]["statement"], acceptance=tasks[i].get("accept", ""),
+             verify_cmd=tasks[i].get("verify"), pinned_vendor=tasks[i].get("vendor"),
+             needs_approval=tasks[i]["class"] in cfg.risky_classes, spec=spec,
+             after_index=sorted({position[k] for k in tasks[i].get("after", [])}))
+        for i in order
+    ])
+    wake(cfg)
+    for i, task in zip(order, added):
+        print(f"{tasks[i]['key']} -> {task.id}")
 
 
 def cmd_list(cfg, store, a):
@@ -84,13 +230,20 @@ def cmd_list(cfg, store, a):
         if not a.all:
             tasks = [t for t in tasks if t.state not in (State.DONE, State.CANCELLED)]
     for t in tasks:
-        print(f"{t.id}\t{t.state}\t{t.cls}\t{t.repo}\t{t.attempts}\t{t.title}")
+        waiting = _waiting_on(store, t)
+        print(f"{t.id}\t{t.state}\t{t.cls}\t{t.repo}\t{t.attempts}\t{t.title}"
+              + (f"\twaiting on {','.join(map(str, waiting))}" if waiting else ""))
 
 
 def cmd_show(cfg, store, a):
     t = _get(store, a.id)
     for k, v in vars(t).items():
+        if k == "after":
+            v = ",".join(map(str, v)) or "none"
         print(f"{k}: {v}")
+    waiting = _waiting_on(store, t)
+    if waiting:
+        print(f"waiting on: {','.join(map(str, waiting))}")
     print("runs:")
     for r in store.runs(a.id):
         print(f"  #{r.id} {r.kind} attempt={r.attempt} {r.vendor}/{r.model}/{r.effort}"
@@ -199,7 +352,13 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--accept")
     s.add_argument("--verify")
     s.add_argument("--vendor")
+    s.add_argument("--after", help="ids of tasks that must be done first, e.g. 3,4")
+    s.add_argument("--spec", help="repo-relative path of the spec this task implements")
     s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("plan")
+    s.add_argument("file")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_plan)
     s = sub.add_parser("list")
     s.add_argument("--state")
     s.add_argument("--all", action="store_true")
@@ -236,7 +395,8 @@ def main(argv: list[str] | None = None) -> int:
         args.fn(cfg, store, args)
         return 0
     except (UserError, ConfigError) as e:
-        print(f"mach: {e}", file=sys.stderr)
+        for line in str(e).splitlines() or [""]:
+            print(f"mach: {line}", file=sys.stderr)
         return 2
     finally:
         if store is not None:

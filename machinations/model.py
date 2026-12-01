@@ -55,6 +55,8 @@ class Task:
     pr_url: str | None
     state_since: float
     created: float
+    after: tuple[int, ...] = ()   # ids of tasks that must be done before this one starts
+    spec: str | None = None       # repo-relative path of the spec this task implements
 
 
 @dataclass(frozen=True)

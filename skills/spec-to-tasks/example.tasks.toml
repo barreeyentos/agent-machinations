@@ -1,0 +1,55 @@
+# Example task file for `mach plan`. It plans a hypothetical change to machinations itself:
+# free-form labels on tasks. Validate it with:
+#   mach plan skills/spec-to-tasks/example.tasks.toml --dry-run
+#
+# Order: label-store first; label-cli and digest-labels run in parallel once it is merged;
+# label-docs follows label-cli. The longest chain is three tasks, so three merges.
+
+repo = "self"
+spec = "docs/specs/2026-11-30-task-labels.md"
+
+[[task]]
+key = "label-store"
+class = "feature"
+title = "Store labels on tasks"
+statement = """Add `labels: tuple[str, ...] = ()` to Task in machinations/model.py and persist it in
+machinations/store.py: a nullable column holding a comma-separated list, added to an existing
+database on open with the same guarded ALTER TABLE pattern the store already uses. Store.add_task
+takes `labels=()`. A label is [a-z0-9-]+; reject anything else with ValueError."""
+accept = """R7: a task added with labels ("ui", "urgent") has the same labels, in order, after the
+database is closed and reopened.
+R8: a database created before this change opens without error, and its tasks have no labels."""
+verify = "@test"
+
+[[task]]
+key = "label-cli"
+class = "feature"
+title = "Add --label to mach add and mach list"
+statement = """In machinations/cli.py: `mach add --label NAME` (repeatable) stores labels on the new
+task; `mach list --label NAME` prints only tasks carrying that label; `mach show` prints
+`labels: a,b`. An invalid label exits 2 with the message from the store."""
+accept = """R9: `mach add ... --label urgent` then `mach list --label urgent` prints that task and
+no task without the label; with no match it prints nothing and exits 0.
+R10: `mach add ... --label "Bad Label"` exits 2 and adds no task."""
+verify = "@test"
+after = ["label-store"]   # needs Task.labels and the store argument
+
+[[task]]
+key = "digest-labels"
+class = "feature"
+title = "Show labels in the digest's escalated section"
+statement = """In machinations/digest.py, append `[label, ...]` after the title of each escalated
+task that has labels. Tasks without labels are printed as they are now."""
+accept = """R11: the digest lists an escalated task labelled "ui" as `... title [ui]`, and an
+unlabelled escalated task exactly as before."""
+verify = "@test"
+after = ["label-store"]   # reads Task.labels
+
+[[task]]
+key = "label-docs"
+class = "docs"
+title = "Document task labels in the README"
+statement = """In README.md under "Add a task", document `--label` on `mach add` and `mach list`,
+with one example, in the README's existing style."""
+accept = "R9, R10: the README describes the flags exactly as the merged CLI behaves."
+after = ["label-cli"]     # documents flags that must exist on the default branch first

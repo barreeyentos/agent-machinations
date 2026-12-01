@@ -693,6 +693,15 @@ class Daemon:
             self._guard(task.id, lambda t=task: self._dispatch_one(t, now))
 
     def _dispatch_one(self, task: Task, now: float) -> None:
+        # A dependency counts only once it is done (merged): this task branches from the
+        # default branch, so the earlier work has to be on it.
+        deps = {dep: self.store.get(dep).state for dep in task.after}
+        cancelled = [dep for dep, state in deps.items() if state == State.CANCELLED]
+        if cancelled:
+            self._escalate(task.id, f"dependency {cancelled[0]} was cancelled")
+            return
+        if any(state != State.DONE for state in deps.values()):
+            return  # stays queued until every dependency is done
         if task.attempts >= self.cfg.max_attempts:
             self._escalate(task.id, f"attempt limit reached ({task.attempts}/{self.cfg.max_attempts})",
                            task.last_failure)
