@@ -11,6 +11,10 @@ machinations is a background daemon, `machd`, and a CLI, `mach`, that hand scope
 
 Put `bin/mach` on your PATH, or call it by full path.
 
+To install the planning skills in your agent CLI, see "Install as a plugin" in `skills/README.md`. For Claude Code:
+
+    /plugin install machinations --marketplace barreeyentos/agent-machinations
+
 ## Register a repo
 
 Add a section to the config. The verify names are what tasks refer to as `@name`.
@@ -124,3 +128,7 @@ On Mondays `machinations.reflect` builds a failure report from the ledger with S
     python3 -m unittest discover -s tests -v
 
 Tests use fake CLI executables and a temporary home. They never call a real agent or the network.
+
+## License
+
+MIT. See `LICENSE`. The vendored skills in `skills/` keep their own notices in `THIRD_PARTY_NOTICES.md`.

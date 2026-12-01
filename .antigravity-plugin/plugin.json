@@ -1,0 +1,26 @@
+{
+  "name": "machinations",
+  "displayName": "Machinations",
+  "version": "0.1.0",
+  "description": "Planning skills for the machinations control plane: take an idea to a spec, a spec to executable checks, and a spec to a task file that the mach CLI queues.",
+  "suggestedPrompts": [
+    "I have an idea I'd like to turn into a spec",
+    "Turn this spec into tasks for mach"
+  ],
+  "category": "Developer Tools",
+  "keywords": [
+    "planning",
+    "spec",
+    "verification",
+    "tasks",
+    "skills",
+    "agents"
+  ],
+  "author": {
+    "name": "barreeyentos",
+    "url": "https://github.com/barreeyentos"
+  },
+  "homepage": "https://github.com/barreeyentos/agent-machinations",
+  "repository": "https://github.com/barreeyentos/agent-machinations",
+  "license": "MIT"
+}
