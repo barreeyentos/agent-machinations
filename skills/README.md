@@ -15,6 +15,9 @@ These skills are the planning front end for machinations. You run them in your o
 ## Order
 
 ```
+  setup         (once per machine)
+       |
+       v
   onboard-repo  (once per repo)
        |
        v
@@ -31,7 +34,7 @@ Each skill stops for your approval before it queues anything or overwrites a fil
 
 ## Install as a plugin
 
-The repo root is a plugin for all three agent CLIs. Each one installs the nine skills in this folder.
+The repo root is a plugin for all three agent CLIs. Each one installs the ten skills in this folder.
 
 Claude Code:
 
@@ -48,13 +51,13 @@ Antigravity installs from a directory, so clone the repo first:
     git clone https://github.com/barreeyentos/agent-machinations
     agy plugin install agent-machinations
 
-Start a new session afterwards. The plugin installs the skills only. The `mach` command the skills call comes from this repo's `bin/` folder; see the top-level README.
+Start a new session afterwards. The plugin installs the skills only. Run the setup skill next: it installs the daemon and the `mach` command the other skills call.
 
 What was checked on a machine with Claude Code 2.1.332, Codex CLI 0.169.0 and agy 1.5.20:
 
 - Claude Code: `claude plugin validate` passes for the plugin and for the marketplace file. The install commands were not run.
-- Codex: adding this repo as a local marketplace and running `codex plugin add machinations@machinations` installed all nine skills, in a temporary Codex home. Adding the marketplace by its GitHub name was not run.
-- Antigravity: `agy plugin validate` passes and counts nine skills. `agy plugin install` was not run.
+- Codex: adding this repo as a local marketplace and running `codex plugin add machinations@machinations` installed all ten skills, in a temporary Codex home. Adding the marketplace by its GitHub name was not run.
+- Antigravity: `agy plugin validate` passes and counts ten skills. `agy plugin install` was not run.
 
 The manifests are `.claude-plugin/`, `.codex-plugin/`, `.agents/plugins/marketplace.json` and `.antigravity-plugin/`. A test keeps their name and version the same.
 
