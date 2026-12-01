@@ -9,6 +9,7 @@ from .briefs import REPO_DOCS, TEMPLATES
 from .config import Config, ConfigError, default_config_path, load_config
 from .model import TRANSITIONS, InvalidTransition, State
 from .store import Store
+from .update import UpdateError, update
 
 PAUSE_FILE = "PAUSE"
 KILL_FILE = "KILL"
@@ -339,6 +340,13 @@ def cmd_repo_init(cfg, store, a):
         print(f"{name}: written")
 
 
+def cmd_update(cfg, store, a):
+    try:
+        update(store, pull=not a.no_pull, restart=a.restart)
+    except UpdateError as e:
+        raise UserError(str(e)) from None
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="mach")
     sub = p.add_subparsers(dest="command", required=True)
@@ -375,6 +383,11 @@ def _parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_pause)
     sub.add_parser("resume").set_defaults(fn=cmd_resume)
     sub.add_parser("status").set_defaults(fn=cmd_status)
+    s = sub.add_parser("update")
+    s.add_argument("--no-pull", action="store_true", help="do not git pull the clone first")
+    s.add_argument("--restart", action="store_true",
+                   help="restart the daemon even if the code is unchanged or tasks are in progress")
+    s.set_defaults(fn=cmd_update)
     repo = sub.add_parser("repo").add_subparsers(dest="repo_command", required=True)
     s = repo.add_parser("init")
     s.add_argument("name")
