@@ -1,6 +1,6 @@
 {
   "name": "machinations",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Planning skills for the machinations control plane: take an idea to a spec, a spec to executable checks, and a spec to a task file that the mach CLI queues.",
   "author": {
     "name": "barreeyentos",

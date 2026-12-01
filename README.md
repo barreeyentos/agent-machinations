@@ -4,6 +4,8 @@ machinations is a background daemon, `machd`, and a CLI, `mach`, that hand scope
 
 ## Install
 
+The setup skill in `skills/setup/` walks an agent through these steps and checks the result. To do it by hand:
+
 1. Run `sh launchd/install.sh`. It creates `~/.machinations/` and copies `config.example.toml` to `~/.machinations/config.toml` if that file does not exist. It then renders the launchd templates into `~/Library/LaunchAgents/` and loads three jobs: `machd` (always on), `digest` (daily 08:00), `reflect` (Mondays 09:00). Logs go to `~/.machinations/logs/`.
 2. Edit `~/.machinations/config.toml`: vendor caps, repos, routing.
 3. Turn on branch protection for the default branch of every repo you register, on the remote. For GitHub, require a pull request before merging and block force pushes. Workers have network access and can read your home directory, so one could in principle push with your own git credentials. The daemon never pushes a default branch, but only branch protection makes that a guarantee.
