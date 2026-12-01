@@ -1,13 +1,13 @@
 ---
 name: spec-to-tasks
-description: Turn an approved spec whose requirements already have checks into one machinations task file, docs/plans/<slug>.tasks.toml, dry-run it with mach plan and queue it on approval. A light alternative to epic and story planning.
+description: Turn an approved spec whose requirements already have checks into one machinations task file, docs/plans/<slug>.tasks.toml, dry-run it with mach plan and queue it on approval. It is a light alternative to epic and story planning.
 ---
 
 # Spec to tasks
 
-Use this when a spec is approved and every requirement in it has a check from spec-to-verification. It produces one file, `docs/plans/<slug>.tasks.toml` (the spec's slug), in the `mach plan` format, and after approval queues it.
+Use this when a spec is approved and every requirement in it has a check from spec-to-verification. It produces one file, `docs/plans/<slug>.tasks.toml` named with the spec's slug, in the `mach plan` format, and after approval queues it.
 
-This is a much lighter alternative to epic-and-story planning. Write no epics, sprints, PRD, story files, story points, estimates or assignees. One spec of about a page, one task file.
+This is a much lighter alternative to epic-and-story planning. Write no epics, sprints, PRD, story files, story points, estimates or assignees. One spec of about a page produces one task file.
 
 ## Before you start
 
@@ -20,7 +20,7 @@ Read the spec and `REQUIREMENTS.md`. Every requirement ID in the spec must have 
    - is one pull request a reviewer can read in one sitting: one component or layer, a few hundred changed lines at most;
    - cites in `accept` the requirement IDs it covers, with the observable result for each;
    - has a `verify` that exists in the config as `@name`, or depends on the task that creates it;
-   - takes its `class` from `[routing]`: `feature` or `bugfix` for code, a review-only class such as `docs` for writing (no `verify` needed), and a risky class such as `infra` only where it truly applies, since those wait for `mach approve`;
+   - takes its `class` from `[routing]`: `feature` or `bugfix` for code, a review-only class such as `docs` for writing, which needs no `verify`, and a risky class such as `infra` only where it applies, since those wait for `mach approve`;
    - has a `statement` of a few lines saying what to build and where. The worker is pointed to the spec file; do not paste the spec into the statement.
 3. Add `after` only where the code cannot be written until the earlier change is on the default branch: it calls a function, uses a schema or runs a check that the earlier task creates. A dependent task starts only after the earlier one is merged, so a chain of four tasks is four merges by the user, one after another. Keep chains short and let independent tasks run in parallel.
 4. Write the file, with `repo` and `spec` at the top. `example.tasks.toml` in this skill's folder is a complete example. One task looks like:

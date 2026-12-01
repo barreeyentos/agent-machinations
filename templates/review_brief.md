@@ -12,7 +12,7 @@ $acceptance
 
 $repo_docs## Verify output
 
-The verify command was run by the daemon. Its (tail) output:
+The daemon ran the verify command. The tail of its output:
 
 ```
 $verify_output

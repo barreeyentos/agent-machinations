@@ -20,4 +20,4 @@
 
 ## More context
 
-ARCHITECTURE.md, REQUIREMENTS.md, VERIFY.md, DECISIONS.md and PITFALLS.md at the repo root.
+See ARCHITECTURE.md, REQUIREMENTS.md, VERIFY.md, DECISIONS.md and PITFALLS.md at the repo root.
