@@ -1,6 +1,6 @@
 # Planning skills
 
-These skills are the planning front end for machinations. You run them in your own interactive agent session (Claude Code, Codex or Antigravity), in the repo you want to change. They take an idea to a one-page spec, the spec to checks that prove it, and the spec to a task file that `mach plan` queues. The daemon only executes; you approve the spec, the checks and the task list, and each task still ends at a pull request you merge.
+These skills are the planning front end for machinations. You run them in your own interactive agent session in Claude Code, Codex or Antigravity, in the repo you want to change. They take an idea to a one-page spec, the spec to checks that prove it, and the spec to a task file that `mach plan` queues. The daemon only executes; you approve the spec, the checks and the task list, and each task still ends at a pull request you merge.
 
 | Skill | Use it | Produces |
 |-------|--------|----------|
@@ -27,36 +27,36 @@ These skills are the planning front end for machinations. You run them in your o
                                                          escalated? --> triage
 ```
 
-Each skill stops for your approval before it queues anything or overwrites a file. Commit the spec, `REQUIREMENTS.md`, `VERIFY.md` and any check scripts to the default branch before running `mach plan`: every task's worktree starts from that branch. A task that depends on another starts only after that one is merged, so keep dependency chains short.
+Each skill stops for your approval before it queues anything or overwrites a file. Commit the spec, `REQUIREMENTS.md`, `VERIFY.md` and any check scripts to the default branch before running `mach plan`, because every task's worktree starts from that branch. A task that depends on another starts only after that one is merged, so keep dependency chains short.
 
 ## Install by copying
 
-Until plugin packaging exists, copy the skill folders (each whole, so `spec-template.md`, `example.tasks.toml` and `references/` come along) into a folder your harness reads. From this repo's root, for example for Claude Code:
+Until plugin packaging exists, copy each skill folder whole into a folder your agent CLI reads, so `spec-template.md`, `example.tasks.toml` and `references/` come along. For example, for Claude Code, run this from this repo's root:
 
     mkdir -p ~/.claude/skills
     for s in skills/*/; do cp -R "${s%/}" ~/.claude/skills/; done
 
-Strip the trailing slash as shown: on macOS, `cp -R dir/ dest/` copies the folder's contents rather than the folder.
+Strip the trailing slash as shown. On macOS, `cp -R dir/ dest/` copies the folder's contents rather than the folder.
 
-| Harness | Personal (all repos) | Per project (in the target repo) |
-|---------|----------------------|----------------------------------|
+| Agent CLI | Personal (all repos) | Per project (in the target repo) |
+|-----------|----------------------|----------------------------------|
 | Claude Code | `~/.claude/skills/` | `.claude/skills/` |
 | Codex | `~/.codex/skills/` (or `$CODEX_HOME/skills/`) | `.agents/skills/` |
 | Antigravity (`agy`) | `~/.gemini/config/skills/` | `.agents/skills/` |
 
 What was confirmed on a machine with Claude Code 2.1.332, Codex CLI 0.169.0 and agy 1.5.20, and what was not:
 
-- Claude Code, `~/.claude/skills/`: confirmed. `claude plugin --help` says `claude plugin init` scaffolds at `~/.claude/skills/<name>/` and that it loads next session, and the folder exists. `.claude/skills/` per project is not mentioned by `claude --help` or `claude plugin --help`; not confirmed from help output.
-- Codex, `~/.codex/skills/`: confirmed. The folder exists and holds skills in this same `<name>/SKILL.md` layout, and Codex's bundled skill-installer skill installs into `$CODEX_HOME/skills/<name>`, defaulting to `~/.codex/skills`. `.agents/skills/` per project is not mentioned by `codex --help` or `codex plugin --help`; not confirmed.
+- Claude Code, `~/.claude/skills/`: confirmed. `claude plugin --help` says `claude plugin init` writes starter files at `~/.claude/skills/<name>/` and that it loads next session, and the folder exists. Neither `claude --help` nor `claude plugin --help` mentions `.claude/skills/` per project, so it is not confirmed from help output.
+- Codex, `~/.codex/skills/`: confirmed. The folder exists and holds skills in this same `<name>/SKILL.md` layout, and Codex's bundled skill-installer skill installs into `$CODEX_HOME/skills/<name>`, defaulting to `~/.codex/skills`. Neither `codex --help` nor `codex plugin --help` mentions `.agents/skills/` per project, so it is not confirmed.
 - Antigravity, `.agents/skills/<name>/SKILL.md` per project and `~/.gemini/config/skills/` personal: confirmed only from the documentation in agy's bundled built-in skills (`agy-customizations` and `plugin`). `agy --help` and `agy plugin --help` do not name a skills folder, and `~/.gemini/config/skills/` did not exist on the machine checked.
 
-After copying, start a new session so the harness picks the skills up.
+After copying, start a new session so the agent CLI picks the skills up.
 
 ## Vendored skills
 
-`create-verification-skill` and `maintain-verification-skill` are copied unchanged from pstack under its MIT license; see `THIRD_PARTY_NOTICES.md` at the repo root. They name no other pstack skill or file beyond each other and their own `references/`. They do refer to things that are specific to Cursor or to harness features:
+`create-verification-skill` and `maintain-verification-skill` are copied unchanged from pstack under its MIT license; see `THIRD_PARTY_NOTICES.md` at the repo root. They name no other pstack skill or file beyond each other and their own `references/`. They do refer to things that are specific to Cursor or to agent CLI features:
 
-- `.cursor/skills/verify-<app>/` (where `create-verification-skill` writes the generated skill, and where `maintain-verification-skill` looks for it): Cursor's project skills folder. Elsewhere, use your harness's per-project folder from the table above, such as `.claude/skills/verify-<app>/` or `.agents/skills/verify-<app>/`, and name it in the repo's `VERIFY.md`.
-- `/create-verification-skill` and `/maintain-verification-skill`: slash-command names for these two skills. In a harness without slash commands, ask the agent to use the skill by name.
-- `disable-model-invocation: true` in both frontmatters: a Claude Code setting that means the agent will not start the skill on its own; you invoke it. Other harnesses may ignore it. `spec-to-verification` tells the agent to read `create-verification-skill/SKILL.md` directly, which works either way.
-- "One read-only subagent per feature file, launched concurrently" in `maintain-verification-skill`: in a harness without subagents, read the feature files one at a time in the same session.
+- `.cursor/skills/verify-<app>/`: Cursor's project skills folder, where `create-verification-skill` writes the generated skill and where `maintain-verification-skill` looks for it. Elsewhere, use your agent CLI's per-project folder from the table above, such as `.claude/skills/verify-<app>/` or `.agents/skills/verify-<app>/`, and name it in the repo's `VERIFY.md`.
+- `/create-verification-skill` and `/maintain-verification-skill`: slash-command names for these two skills. In an agent CLI without slash commands, ask the agent to use the skill by name.
+- `disable-model-invocation: true` in both frontmatters: a Claude Code setting that means the agent will not start the skill on its own; you invoke it. Other agent CLIs may ignore it. `spec-to-verification` tells the agent to read `create-verification-skill/SKILL.md` directly, which works either way.
+- "One read-only subagent per feature file, launched concurrently" in `maintain-verification-skill`: in an agent CLI without subagents, read the feature files one at a time in the same session.

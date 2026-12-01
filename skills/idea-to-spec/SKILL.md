@@ -22,8 +22,8 @@ This is not a PRD. Leave out personas, user stories, market context, timelines, 
    - R7: A user who requests a password reset receives one email with a link; opening the link more than 30 minutes later shows "link expired" and does not sign them in.
    ```
 
-7. Keep the spec under about 60 lines. If it grows past that, the idea is several changes: propose a split and write the spec for the first part only.
-8. Show the user the whole spec and stop (see the approval gate).
+7. Keep the spec under about 60 lines. If it grows past that, the idea is several changes. Propose a split and write the spec for the first part only.
+8. Show the user the whole spec and stop, as the approval gate says.
 9. After approval, set `Status: approved` in the spec and append one section per requirement to `REQUIREMENTS.md`, in the format the file already uses:
 
    ```

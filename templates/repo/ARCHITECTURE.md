@@ -14,7 +14,7 @@
 
 ## Invariants
 
-<!-- Rules that must always hold, each one line, e.g. "every write goes through X". -->
+<!-- Rules that must always hold, each one line, for example "every write goes through X". -->
 
 ## Security notes
 
