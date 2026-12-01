@@ -20,7 +20,8 @@ EXAMPLE_CONFIG = ROOT / "config.example.toml"
 EXAMPLE_TASKS = SKILLS / "spec-to-tasks" / "example.tasks.toml"
 
 NEW_SKILLS = ("idea-to-spec", "spec-to-verification", "spec-to-tasks", "onboard-repo", "triage")
-VENDORED_SKILLS = ("create-verification-skill", "maintain-verification-skill")
+VENDORED_SKILLS = ("create-verification-skill", "maintain-verification-skill", "unslop",
+                   "deslop")
 MAX_LINES = 90
 MAX_DESCRIPTION = 300
 

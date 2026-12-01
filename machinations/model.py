@@ -63,7 +63,7 @@ class Task:
 class Run:
     id: int
     task_id: int
-    kind: str  # 'work' | 'review' | 'compress'
+    kind: str  # 'work' | 'review' | 'compress' | 'polish'
     attempt: int
     vendor: str
     model: str

@@ -26,7 +26,7 @@ $repo_docs## Summary of earlier attempts
 
 $summary
 $failure
-## Handoff contract
+$code_cleanup$writing## Handoff contract
 
 When you finish, write `HANDOFF.md` at the worktree root with exactly three headings, each under 10 lines:
 

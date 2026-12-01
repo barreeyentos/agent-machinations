@@ -45,11 +45,16 @@ class WorkBriefTests(unittest.TestCase):
         self.assertTrue(b.rstrip().endswith("under 10 lines.") or "## Unresolved" in b[-600:])
 
     def test_failure_section_only_when_set(self):
-        b = briefs.build_work_brief(make_task(), make_repo(), make_cfg())
-        self.assertNotIn("Last failure", b)
+        base = briefs.build_work_brief(make_task(), make_repo(), make_cfg())
+        self.assertNotIn("Last failure", base)
         b = briefs.build_work_brief(make_task(last_failure="boom " * 5000), make_repo(), make_cfg())
         self.assertIn("Last failure", b)
-        self.assertLess(len(b), 6000 + 6000)
+        # 25,000 characters of failure output are cut to the 6,000 character cap.
+        self.assertLess(len(b), len(base) + 6000 + 300)
+
+    def test_brief_without_history_stays_small(self):
+        # Sent on every run. Practices, code cleanup and writing rules are the bulk of it.
+        self.assertLess(len(briefs.build_work_brief(make_task(), make_repo(), make_cfg())), 8000)
 
     def test_no_verify_command(self):
         b = briefs.build_work_brief(make_task(verify_cmd=None), make_repo(), make_cfg())
@@ -255,6 +260,179 @@ class VerdictTests(unittest.TestCase):
         for bad in ("looks good", "", '{"verdict": "maybe"}', '{"verdict":"changes","reasons":"x"}', "[1]"):
             with self.assertRaises(ValueError, msg=bad):
                 briefs.parse_verdict(bad)
+
+
+class WritingRulesTests(unittest.TestCase):
+    SKILL = briefs.REPO_ROOT / "skills" / "unslop" / "SKILL.md"
+
+    def test_rules_are_the_skill_body_without_frontmatter(self):
+        rules = briefs.writing_rules()
+        self.assertFalse(rules.startswith("---"))
+        self.assertNotIn("disable-model-invocation", rules)
+        self.assertNotIn("name: unslop", rules)
+        self.assertIn("# Unslop", rules)
+        self.assertIn("7. No AI vocabulary: additionally, crucial, delve", rules)
+        self.assertIn("31. Use the plain word", rules)
+        self.assertTrue(self.SKILL.read_text().rstrip().endswith(rules.rstrip().splitlines()[-1]))
+
+    def test_rules_live_only_in_the_vendored_skill(self):
+        line = "No AI vocabulary: additionally, crucial, delve"
+        root = briefs.REPO_ROOT
+        found = [str(f.relative_to(root)) for d in ("machinations", "templates", "docs", "tests")
+                 for f in (root / d).rglob("*") if f.is_file() and f.suffix in (".py", ".md")
+                 and f.name != "test_briefs.py" and line in f.read_text(errors="replace")]
+        self.assertEqual(found, [])
+
+
+class WorkBriefWritingRulesTests(unittest.TestCase):
+    def test_section_present_when_on_and_before_the_handoff_contract(self):
+        b = briefs.build_work_brief(make_task(last_failure="boom"), make_repo(), make_cfg())
+        self.assertIn("## Writing rules", b)
+        section = b[b.index("## Writing rules"):b.index("## Handoff contract")]
+        for s in ("Before you write HANDOFF.md", "prose you added or changed in this task",
+                  "documentation, comments, docstrings and user-facing text",
+                  "Leave prose you did not touch alone",
+                  "Do not change code behaviour, identifiers, or text inside code blocks",
+                  briefs.writing_rules()):
+            self.assertIn(s, section)
+        self.assertLess(b.index("## Last failure"), b.index("## Writing rules"))
+
+    def test_section_absent_when_off(self):
+        cfg = dataclasses.replace(make_cfg(), unslop_prose=False)
+        b = briefs.build_work_brief(make_task(), make_repo(), cfg)
+        self.assertNotIn("## Writing rules", b)
+        self.assertNotIn("No AI vocabulary", b)
+        self.assertIn("## Handoff contract", b)
+
+    def test_review_brief_has_no_writing_rules(self):
+        b = briefs.build_review_brief(make_task(), "+d", "ok", make_cfg())
+        self.assertNotIn("## Writing rules", b)
+        self.assertNotIn("No AI vocabulary", b)
+
+
+class CodeCleanupTests(unittest.TestCase):
+    def test_rules_come_from_the_vendored_skill_without_frontmatter(self):
+        rules = briefs.code_cleanup_rules()
+        self.assertFalse(rules.startswith("---"))
+        self.assertNotIn("name: deslop", rules)
+        self.assertIn("Defensive checks or try/catch blocks", rules)
+        self.assertIn("Keep behavior unchanged", rules)
+
+    def test_work_brief_has_code_cleanup_before_writing_rules_and_handoff(self):
+        b = briefs.build_work_brief(make_task(), make_repo(), make_cfg())
+        self.assertIn(briefs.code_cleanup_rules(), b)
+        self.assertLess(b.index("## Code cleanup"), b.index("## Writing rules"))
+        self.assertLess(b.index("## Writing rules"), b.index("## Handoff contract"))
+
+    def test_work_brief_omits_code_cleanup_when_switched_off(self):
+        import dataclasses
+        cfg = dataclasses.replace(make_cfg(), deslop_code=False)
+        b = briefs.build_work_brief(make_task(), make_repo(), cfg)
+        self.assertNotIn("## Code cleanup", b)
+        self.assertNotIn("Defensive checks or try/catch blocks", b)
+        self.assertIn("## Handoff contract", b)
+
+    def test_review_brief_has_no_code_cleanup(self):
+        b = briefs.build_review_brief(make_task(), "+d", "ok", make_cfg())
+        self.assertNotIn("## Code cleanup", b)
+
+
+DRAFT_BODY = ("Task 7 (feature), attempt 1 by codex. Run `mach show 7` for the history and see "
+              "https://example.invalid/docs/x.md, (also http://example.invalid/b).\n\n"
+              "## Statement\n\nAdd the frobnicator to `src/frob.py`.\n")
+
+
+class PolishBriefTests(unittest.TestCase):
+    def test_brief_carries_draft_rules_and_instructions(self):
+        b = briefs.build_polish_brief("Add the frobnicator", DRAFT_BODY)
+        for s in ("Add the frobnicator", DRAFT_BODY, briefs.writing_rules(),
+                  "Edit only to satisfy the rules",
+                  "Keep every fact, number, file name, command, link, heading structure and "
+                  "the meaning", "Do not add content",
+                  "Keep text inside code spans and code blocks unchanged",
+                  "under 72 characters", "Return only the JSON object"):
+            self.assertIn(s, b)
+
+    def test_schema(self):
+        s = briefs.POLISH_SCHEMA
+        self.assertEqual(s["type"], "object")
+        self.assertEqual(s["properties"], {"title": {"type": "string"},
+                                           "body": {"type": "string"}})
+        self.assertEqual(sorted(s["required"]), ["body", "title"])
+        self.assertIs(s["additionalProperties"], False)
+
+
+class ParsePolishTests(unittest.TestCase):
+    OBJ = {"title": "New title", "body": "New body"}
+
+    def test_shapes(self):
+        obj = json.dumps(self.OBJ)
+        shapes = {
+            "bare": obj,
+            "fenced": f"Here:\n```json\n{obj}\n```\nthanks",
+            "result envelope": json.dumps({"type": "result", "result": f"```json\n{obj}\n```"}),
+            "structured envelope": json.dumps({"result": "", "structured_output": self.OBJ}),
+            "embedded in prose": f"ok {obj} done",
+        }
+        for name, text in shapes.items():
+            with self.subTest(name):
+                self.assertEqual(briefs.parse_polish(text), ("New title", "New body"))
+
+    def test_unparseable(self):
+        for bad in ("New title", "", '{"title": "x"}', '{"title": 1, "body": "b"}',
+                    '{"verdict": "approve", "reasons": []}', "[1]"):
+            with self.assertRaises(ValueError, msg=bad):
+                briefs.parse_polish(bad)
+
+    def test_verdict_parsing_unchanged(self):
+        with self.assertRaises(ValueError):
+            briefs.parse_verdict(json.dumps(self.OBJ))
+
+
+class PolishCheckTests(unittest.TestCase):
+    GOOD_BODY = DRAFT_BODY.replace("for the history", "to see the history")
+
+    def check(self, title="Add the frobnicator", body=None):
+        return briefs.polish_problem(DRAFT_BODY, title, self.GOOD_BODY if body is None else body)
+
+    def test_good_result_is_accepted(self):
+        self.assertIsNone(self.check())
+        self.assertIsNone(self.check(title="x" * 100))
+        self.assertIsNone(self.check(body=DRAFT_BODY))
+
+    def test_each_check_rejects(self):
+        n = len(DRAFT_BODY)
+        cases = {
+            "empty title": dict(title=""),
+            "blank title": dict(title="   "),
+            "multi-line title": dict(title="Add the\nfrobnicator"),
+            "over-long title": dict(title="x" * 101),
+            "empty body": dict(body=""),
+            "body too short": dict(body=self.GOOD_BODY[: n // 2 - 1]),
+            "body too long": dict(body=self.GOOD_BODY + "x" * (n // 2 + 10)),
+            "dropped URL": dict(body=self.GOOD_BODY.replace("https://example.invalid/docs/x.md",
+                                                            "the docs page, see the repo")),
+            "dropped second URL": dict(body=self.GOOD_BODY.replace("http://example.invalid/b",
+                                                                   "http://example.invalid/c")),
+            "dropped backticked span": dict(body=self.GOOD_BODY.replace("`mach show 7`",
+                                                                        "mach show 7  ")),
+            "span edited": dict(body=self.GOOD_BODY.replace("`src/frob.py`", "`src/frob2.py`")),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.assertIsNotNone(self.check(**kw))
+
+    def test_trailing_punctuation_is_not_part_of_a_url(self):
+        body = self.GOOD_BODY.replace("x.md, (also http://example.invalid/b).",
+                                      "x.md; also http://example.invalid/b!")
+        self.assertIsNone(self.check(body=body))
+
+    def test_length_bounds_are_inclusive(self):
+        draft = "a" * 100
+        self.assertIsNone(briefs.polish_problem(draft, "t", "b" * 50))
+        self.assertIsNone(briefs.polish_problem(draft, "t", "b" * 150))
+        self.assertIsNotNone(briefs.polish_problem(draft, "t", "b" * 49))
+        self.assertIsNotNone(briefs.polish_problem(draft, "t", "b" * 151))
 
 
 class MiscTests(unittest.TestCase):

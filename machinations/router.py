@@ -43,3 +43,8 @@ def pick_reviewer(task: Task, store: Store, cfg: Config, now: float,
 def pick_compressor(store: Store, cfg: Config, now: float,
                     running: Counter[str]) -> Rung | None:
     return _first(cfg.routing["compress"], store, cfg, now, running)
+
+
+def pick_polisher(store: Store, cfg: Config, now: float,
+                  running: Counter[str]) -> Rung | None:
+    return _first(cfg.routing.get("polish") or cfg.routing["compress"], store, cfg, now, running)

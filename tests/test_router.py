@@ -5,7 +5,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from machinations.config import Config, Rung, VendorCfg
-from machinations.router import available, pick_compressor, pick_reviewer, pick_worker
+from machinations.router import (available, pick_compressor, pick_polisher, pick_reviewer,
+                                 pick_worker)
 from machinations.store import Store
 
 NOW = 1000.0
@@ -135,6 +136,20 @@ class RouterTest(unittest.TestCase):
         self.assertEqual(pick_compressor(self.store, self.cfg, NOW, self.run_counts).vendor, "codex")
         self.store.set_cooldown("codex", NOW + 5, "x")
         self.assertIsNone(pick_compressor(self.store, self.cfg, NOW, self.run_counts))
+
+
+    def test_polisher_uses_the_compress_ladder_without_a_polish_route(self):
+        self.assertEqual(pick_polisher(self.store, self.cfg, NOW, self.run_counts).vendor, "agy")
+        self.store.set_cooldown("agy", NOW + 5, "x")
+        self.assertEqual(pick_polisher(self.store, self.cfg, NOW, self.run_counts).vendor, "codex")
+        self.run_counts["codex"] = 2
+        self.assertIsNone(pick_polisher(self.store, self.cfg, NOW, self.run_counts))
+
+    def test_polisher_uses_its_own_route_when_given(self):
+        cfg = replace(self.cfg, routing={**self.cfg.routing, "polish": [rung("claude")]})
+        self.assertEqual(pick_polisher(self.store, cfg, NOW, self.run_counts).vendor, "claude")
+        self.store.set_cooldown("claude", NOW + 5, "x")
+        self.assertIsNone(pick_polisher(self.store, cfg, NOW, self.run_counts))
 
 
 if __name__ == "__main__":

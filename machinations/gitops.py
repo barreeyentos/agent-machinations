@@ -55,7 +55,7 @@ def _git(cwd: Path, *args: str, check: bool = True,
     return _run(["git", *NO_HOOKS, *args], cwd, check, timeout)
 
 
-def _has_origin(cwd: Path) -> bool:
+def has_origin(cwd: Path) -> bool:
     return "origin" in _git(cwd, "remote").stdout.split()
 
 
@@ -65,7 +65,7 @@ def _ref_exists(cwd: Path, ref: str) -> bool:
 
 def base_ref(repo: RepoCfg) -> str:
     """The ref create_worktree branches from: origin/<default> when origin exists, else <default>."""
-    return f"origin/{repo.default_branch}" if _has_origin(Path(repo.path)) else repo.default_branch
+    return f"origin/{repo.default_branch}" if has_origin(Path(repo.path)) else repo.default_branch
 
 
 def merge_base(worktree: Path, ref: str) -> str:
@@ -152,7 +152,7 @@ def _gh_pr_create(worktree: Path, branch: str, title: str, body: str) -> str:
 
 
 def push_and_pr(worktree: Path, branch: str, title: str, body: str) -> str | None:
-    if not _has_origin(worktree):
+    if not has_origin(worktree):
         return None
     if branch in _default_branches(worktree):
         raise GitError(f"refusing to push default branch {branch!r}")

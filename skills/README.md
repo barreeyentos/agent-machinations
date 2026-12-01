@@ -60,3 +60,7 @@ After copying, start a new session so the agent CLI picks the skills up.
 - `/create-verification-skill` and `/maintain-verification-skill`: slash-command names for these two skills. In an agent CLI without slash commands, ask the agent to use the skill by name.
 - `disable-model-invocation: true` in both frontmatters: a Claude Code setting that means the agent will not start the skill on its own; you invoke it. Other agent CLIs may ignore it. `spec-to-verification` tells the agent to read `create-verification-skill/SKILL.md` directly, which works either way.
 - "One read-only subagent per feature file, launched concurrently" in `maintain-verification-skill`: in an agent CLI without subagents, read the feature files one at a time in the same session.
+
+`unslop` is also copied unchanged from pstack. It is not a planning skill: `machd` reads its rules into work briefs and into the run that edits pull request text, as described under "Writing cleanup before a pull request" in the top-level README.
+
+`deslop` is copied unchanged from Cursor's cursor-team-kit. It is not a planning skill either: `machd` reads its rules into work briefs, as described under "Code cleanup before a pull request" in the top-level README.

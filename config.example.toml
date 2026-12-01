@@ -24,6 +24,21 @@ summary_cap_chars = 4000
 failure_cap_chars = 6000
 tick_seconds = 30
 
+# Code cleanup before a pull request.
+# deslop_code: the work brief tells the worker to check the code it added or changed against
+# the rules in skills/deslop/SKILL.md (needless comments, abnormal defensive checks, casts that
+# bypass types, deep nesting) before it writes HANDOFF.md. No extra model run.
+deslop_code = true
+
+# Writing cleanup before a pull request. Both cover prose only, never code.
+# unslop_prose: the work brief tells the worker to apply the rules in skills/unslop/SKILL.md
+# to the prose it added or changed, before it writes HANDOFF.md. No extra model run.
+# polish_pr_text: after a review approves, one cheap read-only run (the 'polish' route below)
+# edits the PR title and description to the same rules. Skipped when the repo has no origin.
+# If that run fails or its result fails the checks, the PR uses the unedited text.
+unslop_prose = true
+polish_pr_text = true
+
 # Vendors. Caps keep the daemon from draining a subscription you also use by hand:
 # at most floor(max_runs_per_window * (1 - reserve_fraction)) runs per window_seconds.
 [vendors.claude]
@@ -58,7 +73,8 @@ notes = "The control plane itself. Python 3.14, standard library only."
 test = "python3 -m unittest discover -s tests"
 
 # Routing: task class -> ladder of rungs, cheapest first. A failed attempt moves one rung up.
-# 'review' and 'compress' are required. Model names were confirmed from each CLI's model list
+# 'review' and 'compress' are required. 'polish' is optional; without it the PR text run
+# uses the 'compress' ladder. Model names were confirmed from each CLI's model list
 # (see docs/adapters.md); agy ids already carry their effort level.
 [routing]
 feature = [
@@ -92,6 +108,10 @@ review = [
   { vendor = "agy", model = "gemini-4-hydrogen-high", effort = "high" },
 ]
 compress = [
+  { vendor = "claude", model = "haiku", effort = "low" },
+  { vendor = "agy", model = "gemini-3.8-flash-low", effort = "low" },
+]
+polish = [
   { vendor = "claude", model = "haiku", effort = "low" },
   { vendor = "agy", model = "gemini-3.8-flash-low", effort = "low" },
 ]
