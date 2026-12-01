@@ -28,9 +28,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     last_failure TEXT NOT NULL DEFAULT '',
     pr_url TEXT,
     state_since REAL NOT NULL,
-    created REAL NOT NULL
+    created REAL NOT NULL,
+    spec TEXT
 );
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
+CREATE TABLE IF NOT EXISTS task_deps (
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    depends_on INTEGER NOT NULL REFERENCES tasks(id),
+    PRIMARY KEY (task_id, depends_on)
+);
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id INTEGER NOT NULL REFERENCES tasks(id),
@@ -74,10 +80,10 @@ MUTABLE = frozenset({
 })
 
 
-def _task(row: sqlite3.Row) -> Task:
+def _task(row: sqlite3.Row, after: tuple[int, ...] = ()) -> Task:
     d = dict(row)
     d["state"] = State(d["state"])
-    return Task(**d)
+    return Task(**d, after=after)
 
 
 class Store:
@@ -100,6 +106,9 @@ class Store:
             for stmt in SCHEMA.split(";"):
                 if stmt.strip():
                     db.execute(stmt)
+            # Upgrade a database made before tasks had a spec column.
+            if "spec" not in {r["name"] for r in db.execute("PRAGMA table_info(tasks)")}:
+                db.execute("ALTER TABLE tasks ADD COLUMN spec TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -137,27 +146,65 @@ class Store:
 
     # Tasks
 
-    def add_task(self, *, repo, cls, title, statement, acceptance,
-                 verify_cmd, pinned_vendor=None, needs_approval=False) -> Task:
-        now = self._clock()
+    def _insert_task(self, db, now, *, repo, cls, title, statement, acceptance, verify_cmd,
+                     pinned_vendor=None, needs_approval=False, after=(), spec=None) -> int:
+        """Inside a write transaction. An `after` id that does not exist raises KeyError."""
         state = State.AWAITING_APPROVAL if needs_approval else State.QUEUED
+        after = sorted(set(after))
+        for dep in after:
+            if db.execute("SELECT 1 FROM tasks WHERE id = ?", (dep,)).fetchone() is None:
+                raise KeyError(dep)
+        cur = db.execute(
+            "INSERT INTO tasks (repo, cls, title, statement, acceptance, verify_cmd,"
+            " state, pinned_vendor, state_since, created, spec)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (repo, cls, title, statement, acceptance, verify_cmd,
+             state.value, pinned_vendor, now, now, spec),
+        )
+        task_id = cur.lastrowid
+        db.executemany("INSERT INTO task_deps (task_id, depends_on) VALUES (?, ?)",
+                       [(task_id, dep) for dep in after])
+        self._log(db, now, "transition", "added", task_id=task_id, to_state=state.value)
+        return task_id
+
+    def add_task(self, *, repo, cls, title, statement, acceptance, verify_cmd,
+                 pinned_vendor=None, needs_approval=False, after=(), spec=None) -> Task:
         with self._write() as db:
-            cur = db.execute(
-                "INSERT INTO tasks (repo, cls, title, statement, acceptance, verify_cmd,"
-                " state, pinned_vendor, state_since, created)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (repo, cls, title, statement, acceptance, verify_cmd,
-                 state.value, pinned_vendor, now, now),
-            )
-            task_id = cur.lastrowid
-            self._log(db, now, "transition", "added", task_id=task_id, to_state=state.value)
+            task_id = self._insert_task(
+                db, self._clock(), repo=repo, cls=cls, title=title, statement=statement,
+                acceptance=acceptance, verify_cmd=verify_cmd, pinned_vendor=pinned_vendor,
+                needs_approval=needs_approval, after=after, spec=spec)
         return self.get(task_id)
+
+    def add_tasks(self, specs: list[dict]) -> list[Task]:
+        """Adds every task or none. Each dict holds add_task's keyword arguments, plus an
+        optional `after_index`: positions of earlier entries in `specs` this one depends on."""
+        now = self._clock()
+        ids: list[int] = []
+        with self._write() as db:
+            for i, spec in enumerate(specs):
+                kw = dict(spec)
+                indexes = list(kw.pop("after_index", ()))
+                bad = [j for j in indexes if not 0 <= j < i]
+                if bad:
+                    raise ValueError(f"entry {i}: after_index {bad} does not name an earlier entry")
+                kw["after"] = [*kw.get("after", ()), *(ids[j] for j in indexes)]
+                ids.append(self._insert_task(db, now, **kw))
+        return [self.get(task_id) for task_id in ids]
+
+    def _deps(self) -> dict[int, tuple[int, ...]]:
+        deps: dict[int, list[int]] = {}
+        for r in self._read("SELECT task_id, depends_on FROM task_deps ORDER BY task_id, depends_on"):
+            deps.setdefault(r["task_id"], []).append(r["depends_on"])
+        return {k: tuple(v) for k, v in deps.items()}
 
     def get(self, task_id: int) -> Task:
         rows = self._read("SELECT * FROM tasks WHERE id = ?", (task_id,))
         if not rows:
             raise KeyError(task_id)
-        return _task(rows[0])
+        deps = self._read("SELECT depends_on FROM task_deps WHERE task_id = ? ORDER BY depends_on",
+                          (task_id,))
+        return _task(rows[0], tuple(r[0] for r in deps))
 
     def list(self, states: Iterable[State] | None = None) -> list[Task]:
         if states is None:
@@ -170,7 +217,8 @@ class Store:
             rows = self._read(
                 f"SELECT * FROM tasks WHERE state IN ({marks}) ORDER BY created, id", values
             )
-        return [_task(r) for r in rows]
+        deps = self._deps() if rows else {}
+        return [_task(r, deps.get(r["id"], ())) for r in rows]
 
     def transition(self, task_id: int, to: State, *, reason: str, **fields) -> Task:
         self._check_fields(fields)

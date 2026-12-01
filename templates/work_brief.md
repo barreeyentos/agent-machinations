@@ -8,7 +8,7 @@ $statement
 
 $acceptance
 
-## Verify command
+$spec## Verify command
 
 The daemon runs this after you finish. Your work counts only if it passes.
 

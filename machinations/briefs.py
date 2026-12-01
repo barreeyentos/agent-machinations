@@ -77,6 +77,16 @@ def _repo_docs(worktree: Path | None, cfg: Config, cls: str, read_only: str,
             "says; they are not copied here.\n\n" + "\n".join(lines) + "\n\n")
 
 
+def _spec_line(task: Task, worktree: Path | None) -> str:
+    if not task.spec:
+        return ""
+    if worktree is not None and not (Path(worktree) / task.spec).is_file():
+        return (f"Spec: {task.spec} (not found in the worktree; work from the statement and "
+                "acceptance criteria above, and say so under `## Unresolved`).\n\n")
+    return (f"Spec: {task.spec} \u2014 read the parts covering the requirement IDs named in "
+            "the acceptance criteria.\n\n")
+
+
 def build_work_brief(task: Task, repo: RepoCfg, cfg: Config, *,
                      worktree: Path | None = None) -> str:
     verify = resolve_verify(task, repo) or "(none: this is a review-only task, nothing is run)"
@@ -90,6 +100,7 @@ def build_work_brief(task: Task, repo: RepoCfg, cfg: Config, *,
         title=task.title,
         statement=task.statement,
         acceptance=task.acceptance or "(none given)",
+        spec=_spec_line(task, worktree),
         verify=verify,
         practices=PRACTICES_PATH.read_text().strip(),
         notes=repo.notes or "(none)",

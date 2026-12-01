@@ -46,6 +46,31 @@ Briefs point workers and reviewers to these files at the repo root, when they ex
 
 `--file brief.md` reads the statement from a file. `--vendor codex` pins a vendor. `--verify` is required except for review-only classes (`docs`, `research` in the example config). Classes in `risky_classes` wait for `mach approve ID`. Other commands: `mach list [--state S] [--all]`, `mach show ID`, `mach status`.
 
+## Planning a set of tasks
+
+`--after 3,4` on `mach add` makes a task wait for tasks 3 and 4. `--spec docs/specs/x.md` gives the repo-relative path of the spec the task implements; the brief tells the worker to read it and never copies it in.
+
+A dependent task starts only after the earlier one is merged (or marked with `mach done`), because it branches from the default branch and the earlier work has to be there. Until then it stays `queued`, and `mach list` and `mach show` say what it is waiting on. If a dependency is cancelled, the dependent task escalates.
+
+To queue a whole plan at once, write a task file and run `mach plan FILE`:
+
+    repo = "myapp"                                     # required, a registered repo
+    spec = "docs/specs/2026-11-30-password-reset.md"   # optional, given to every task
+
+    [[task]]
+    key = "reset-token-model"     # required, unique in the file, [a-z0-9-]+
+    class = "feature"             # required, a routing class
+    title = "Add reset token model"
+    statement = """What to build."""
+    accept = "R3: tokens expire after 30 minutes."   # required unless review-only
+    verify = "@test"                                 # required unless review-only
+    after = []                    # optional, keys of other tasks in this file
+    vendor = "codex"              # optional
+
+`mach plan` checks the whole file first, with the same rules as `mach add` plus unique keys, defined `after` keys, no dependency cycles and no unknown fields. If anything is wrong it lists every problem, one per line, and adds nothing. Otherwise it adds every task in one go, in dependency order, and prints `key -> id` for each. `--dry-run` checks the file and prints the order without adding anything. Risky classes still wait for `mach approve`.
+
+Skills that take an idea to a spec and a spec to a task file are in `skills/`; see `skills/README.md`.
+
 ## What happens to a task
 
 1. `queued`: the router picks a vendor and model from the class's routing ladder, within the vendor's caps.
